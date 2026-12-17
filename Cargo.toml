@@ -1,6 +1,6 @@
 [package]
 name = "bot2bot"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "bot2bot (formerly cli2a2a) — Turn any AI Coding CLI (agy / claude / codex / gemini / custom) into a standard A2A worker or Scope-routed Hub in a single Rust binary"
 license = "MIT"

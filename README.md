@@ -21,7 +21,7 @@
 
 现在很多开发者家里都有一台闲置笔记本 / Linux 小主机（HomeLab），平时在上面装了 **Antigravity (`agy`)**、**Claude Code (`claude`)**、**Codex CLI (`codex`)** 或 **Gemini CLI (`gemini`)**。
 
-`bot2bot v0.3.0`（原 `cli2a2a`）提供两种可自由切换的运行模式，满足从“单机直连”到“多 Bot 跨项目自动协作”的全场景需求：
+`bot2bot v0.3.1`（原 `cli2a2a`）提供两种可自由切换的运行模式，满足从“单机直连”到“多 Bot 跨项目自动协作”的全场景需求：
 
 | 对比项 | Mode 1：单机直连模式（默认，100% 向后兼容） | Mode 2：Hub 总管 + Scope 自动路由 + 任务池 + Worktree 隔离（v0.3.0 新增） |
 | --- | --- | --- |
@@ -136,20 +136,21 @@ git -C ~/projects/ios-eye worktree add ../ios-eye-wt-bot -b bot/visual-diff
 
 # Worker B：负责上游工作流与笔记同步
 ./target/release/bot2bot worker \
-  --host 127.0.0.1 --port 8092 \
-  --name pobbot \
-  --scope "pobbot,wechat,obsidian" \
-  --cwd ~/projects/pobbot \
+  --host 127.0.0.1,10.0.0.2 --port 8092 \
+  --name notes-bot \
+  --display-name "Notes Sync Bot" \
+  --scope "notes-bot,wechat,obsidian" \
+  --cwd ~/projects/notes-bot \
   --hub http://127.0.0.1:8090
 ```
-Worker 启动时及每 30 秒会自动向 Hub 上报心跳、自身 `scope[]` 与 `agent-card.json`。也可在单次提单时通过 `--cwd <worktree-path>` 为每个任务临时指定独立 Git Worktree 目录。
+Worker 启动时及每 30 秒会自动向 Hub 上报心跳、自身 `scope[]`、平台信息（`os`/`arch`）、当前任务状态与 `agent-card.json`。也可在单次提单时通过 `--cwd <worktree-path>` 为每个任务临时指定独立 Git Worktree 目录。
 
 ### 3. 一键跨项目提单（`bot2bot submit`）与任务池协作
 ```bash
 # 方式 A：省略 --to，由 Hub L1 引擎按 Scope 自动命中 ios-eye（0 Token）
 ./target/release/bot2bot submit \
   --hub http://127.0.0.1:8090 \
-  --callback-to pobbot \
+  --callback-to notes-bot \
   --json \
   "在大笔记实测中发现 visual-diff 阈值过严，请优化并补充单测"
 
@@ -159,12 +160,12 @@ Worker 启动时及每 30 秒会自动向 Hub 上报心跳、自身 `scope[]` �
   --to ios-eye \
   --tags "visual-diff,ios-testing" \
   --cwd ~/projects/ios-eye-wt-bot \
-  --callback-to pobbot \
+  --callback-to notes-bot \
   --json \
   "修复 visual-diff 对比误报，完成后更新关联 GitHub Issue 并提 PR"
 ```
 - **本地共享任务池 + GitHub 协同**：所有工单实时落盘于 Hub 本地 JSON 任务池（`~/.bot2bot/hub/tasks/`），并可通过 `GET /hub/tasks` / `--json` 无缝对接 GitHub Issues / PR 工作流。
-- **无人工干预闭环**：当 `ios-eye` 完成任务后，自动回调 Hub 的 `POST /hub/callback` 更新任务池状态；若工单带有 `--callback-to pobbot`，Hub 会自动向 `pobbot` 派发一条结果通知任务（附带原任务 ID 与修复摘要）。
+- **无人工干预闭环**：当 `ios-eye` 完成任务后，自动回调 Hub 的 `POST /hub/callback` 更新任务池状态；若工单带有 `--callback-to notes-bot`，Hub 会自动向 `notes-bot` 派发一条结果通知任务（附带原任务 ID 与修复摘要）。
 
 ### Hub HTTP API 一览
 
@@ -180,12 +181,30 @@ Worker 启动时及每 30 秒会自动向 Hub 上报心跳、自身 `scope[]` �
 
 ---
 
+## v0.3.1 运维增强：多 IP 弹性监听、`--env-file` 与一键后台服务
+
+- **多 IP 逗号绑定与 VPN 弹性重连**：`bot2bot worker` 与 `bot2bot hub` 均支持 `--host 127.0.0.1,10.0.0.2`。首个 IP 同步快速绑定，其余私网/WireGuard IP 在后台弹性监听（网卡尚未就绪或断线时每 5 秒静默重试），且默认自动优先广播非回环地址。
+- **原生 `--env-file <PATH>` 配置加载**：支持直接从 `.env` 文件加载 `KEY=VALUE`（支持 `#` 注释、`export ` 前缀与引号剥离，已有环境变量优先），无需额外 wrapper 脚本。
+- **Hub 统一看板汇报与富节点元数据**：支持 `--display-name` 并自动采集 `os`/`arch` 与当前执行任务；Mode 2 下只需给 Hub 配置 `--board-url` 与 `--board-token`，Hub 会自动统一向看板汇报自身与全部已注册 Worker（含实时 `online`/`working`/`offline` 状态），并在注册与任务状态变更时即时刷新。
+- **内置 `bot2bot service` 后台服务管理**（自动适配 macOS `launchd` 与 Linux `systemd --user`）：
+```bash
+# 预览生成的 systemd / launchd 配置文件（不落盘）
+bot2bot service install worker --name ios-eye --env-file ~/.config/bot2bot/ios-eye.env --dry-run
+
+# 一键安装并启动后台服务（支持 worker / hub 与 --json）
+bot2bot service install hub --env-file ~/.config/bot2bot/hub.env
+bot2bot service status --json
+bot2bot service uninstall hub
+```
+
+---
+
 ## 可选：部署免费只读进度大看板（Cloudflare Workers）
 
 仓库内置了 `dashboard-worker/` 模板：
 1. 在 Cloudflare 创建 KV 命名空间并填入 `dashboard-worker/wrangler.example.jsonc`；
 2. 执行 `wrangler deploy` 并设置汇报密钥 `wrangler secret put REPORT_TOKEN`；
-3. 启动 `bot2bot`（Mode 1 Worker 或 Mode 2 Hub 均支持）时加上 `--board-url https://a2a.example.com/api/report --board-token <TOKEN>`，即可自动定时向看板汇报在线心跳与所有任务进度。
+3. 启动 `bot2bot`（Mode 1 单机 Worker 或 Mode 2 Hub 统一汇报均支持）时加上 `--board-url https://a2a.example.com/api/report --board-token <TOKEN>`，即可自动定时及事件触发向看板汇报集群节点在线状态与任务进度。
 
 ---
 

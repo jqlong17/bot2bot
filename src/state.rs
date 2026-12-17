@@ -48,6 +48,125 @@ pub fn parse_csv_list(raw: &str) -> Vec<String> {
     out
 }
 
+/// Parse a comma-separated host list into trimmed, deduplicated hosts, falling back to `["127.0.0.1"]`.
+pub fn parse_hosts(raw: &str) -> Vec<String> {
+    let hosts = parse_csv_list(raw);
+    if hosts.is_empty() {
+        vec!["127.0.0.1".to_string()]
+    } else {
+        hosts
+    }
+}
+
+fn is_loopback_or_wildcard(host: &str) -> bool {
+    let h = host.trim();
+    h.eq_ignore_ascii_case("127.0.0.1")
+        || h.eq_ignore_ascii_case("::1")
+        || h.eq_ignore_ascii_case("[::1]")
+        || h.eq_ignore_ascii_case("localhost")
+        || h == "0.0.0.0"
+        || h == "::"
+        || h == "[::]"
+}
+
+/// Format a host and port into a socket bind address, wrapping bare IPv6 literals in brackets.
+pub fn format_bind_addr(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]:{}", host, port)
+    } else {
+        format!("{}:{}", host, port)
+    }
+}
+
+/// Choose the default advertise URL from parsed hosts: prefer the first non-loopback/non-wildcard host,
+/// otherwise fall back to `hosts[0]` (or `127.0.0.1` if empty).
+pub fn default_advertise_url(hosts: &[String], port: u16) -> String {
+    let chosen = hosts
+        .iter()
+        .find(|h| !is_loopback_or_wildcard(h))
+        .or_else(|| hosts.first())
+        .map(|s| s.as_str())
+        .unwrap_or("127.0.0.1");
+    format!("http://{}/", format_bind_addr(chosen, port))
+}
+
+/// Parse KEY=VALUE lines from an env file (ignores blank lines and `#` comments,
+/// strips optional `export ` prefix, strips matching single or double quotes).
+pub fn parse_env_file_content(content: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = if let Some(rest) = line.strip_prefix("export")
+            && rest.starts_with(char::is_whitespace)
+        {
+            rest.trim_start()
+        } else {
+            line
+        };
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let val_trimmed = raw_val.trim();
+        let value = if val_trimmed.len() >= 2
+            && ((val_trimmed.starts_with('"') && val_trimmed.ends_with('"'))
+                || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'')))
+        {
+            &val_trimmed[1..val_trimmed.len() - 1]
+        } else {
+            val_trimmed
+        };
+        pairs.push((key.to_string(), value.to_string()));
+    }
+    pairs
+}
+
+/// Extract `--env-file <path>` or `--env-file=<path>` from raw argv slice (ignoring `service` / `submit` / help flags).
+pub fn extract_env_file_arg(args: &[String]) -> Option<String> {
+    // Skip preloading for help/version or subcommands that don't consume runtime worker/hub env files.
+    if args.iter().skip(1).any(|a| {
+        matches!(a.as_str(), "-h" | "--help" | "-V" | "--version")
+    }) {
+        return None;
+    }
+    if let Some(first_pos) = args.iter().skip(1).find(|a| !a.starts_with('-'))
+        && matches!(first_pos.as_str(), "service" | "submit")
+    {
+        return None;
+    }
+
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--env-file" {
+            if let Some(val) = iter.next() {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--env-file=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Build a `ureq::Agent` with optional HTTP/HTTPS proxy and timeout.
 pub fn build_http_agent(proxy: Option<&str>, timeout_secs: u64) -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(timeout_secs));
@@ -146,8 +265,12 @@ pub struct TaskRecord {
 
 pub struct ServerConfig {
     pub host: String,
+    pub hosts: Vec<String>,
     pub port: u16,
     pub name: String,
+    pub display_name: Option<String>,
+    pub os: String,
+    pub arch: String,
     pub scopes: Vec<String>,
     pub hub_url: Option<String>,
     pub advertise_url: String,
@@ -168,6 +291,7 @@ impl ServerConfig {
         host: String,
         port: u16,
         name: String,
+        display_name: Option<String>,
         scopes: Vec<String>,
         hub_url: Option<String>,
         advertise_url: Option<String>,
@@ -198,6 +322,13 @@ impl ServerConfig {
         let tasks_path = expand_tilde(&tasks_dir);
         fs::create_dir_all(&tasks_path)?;
 
+        let hosts = parse_hosts(&host);
+        let primary_host = hosts[0].clone();
+
+        let normalized_display_name = display_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let normalized_hub = hub_url
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
@@ -206,12 +337,16 @@ impl ServerConfig {
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty())
             .map(|u| if u.ends_with('/') { u } else { format!("{}/", u) })
-            .unwrap_or_else(|| format!("http://{}:{}/", host, port));
+            .unwrap_or_else(|| default_advertise_url(&hosts, port));
 
         Ok(Self {
-            host,
+            host: primary_host,
+            hosts,
             port,
             name,
+            display_name: normalized_display_name,
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
             scopes,
             hub_url: normalized_hub,
             advertise_url: resolved_advertise,
@@ -225,6 +360,13 @@ impl ServerConfig {
             board_url,
             board_token,
         })
+    }
+
+    pub fn effective_display_name(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.name)
     }
 
     pub fn agent_card(&self) -> Value {
@@ -254,6 +396,11 @@ impl ServerConfig {
         let detected: Vec<&str> = self.available_runners.keys().map(|s| s.as_str()).collect();
         json!({
             "name": self.name,
+            "displayName": self.effective_display_name(),
+            "platform": {
+                "os": self.os,
+                "arch": self.arch
+            },
             "description": format!(
                 "Universal Rust bot2bot A2A worker (default runner: {}; detected: {}).",
                 self.default_runner,
@@ -363,23 +510,49 @@ impl ServerConfig {
         out
     }
 
-    pub fn has_working_task(&self) -> bool {
+    pub fn active_working_task_summary(&self) -> Option<String> {
         let Ok(entries) = fs::read_dir(&self.tasks_dir) else {
-            return false;
+            return None;
         };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("json") {
-                if let Ok(raw) = fs::read_to_string(&p) {
-                    if let Ok(t) = serde_json::from_str::<TaskRecord>(&raw) {
-                        if t.status.state == "working" {
-                            return true;
-                        }
-                    }
+        let mut files: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    let mtime = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    Some((mtime, p))
+                } else {
+                    None
                 }
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+
+        for (_, p) in files {
+            if let Ok(raw) = fs::read_to_string(&p)
+                && let Ok(t) = serde_json::from_str::<TaskRecord>(&raw)
+                && t.status.state == "working"
+            {
+                let title: String = t
+                    .prompt
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(100)
+                    .collect();
+                return Some(if title.is_empty() {
+                    t.id
+                } else {
+                    format!("{}: {}", t.id, title)
+                });
             }
         }
-        false
+        None
     }
 
     pub fn register_with_hub(&self) -> Result<()> {
@@ -387,18 +560,23 @@ impl ServerConfig {
             return Ok(());
         };
         let endpoint = format!("{}/hub/register", hub_url);
-        let status = if self.has_working_task() {
+        let current_task = self.active_working_task_summary();
+        let status = if current_task.is_some() {
             "working"
         } else {
             "online"
         };
         let payload = json!({
             "name": self.name,
+            "displayName": self.display_name,
             "url": self.advertise_url,
             "scopes": self.scopes,
+            "os": self.os,
+            "arch": self.arch,
             "defaultRunner": self.default_runner,
             "availableRunners": self.available_runner_names(),
             "status": status,
+            "currentTask": current_task,
             "agentCard": self.agent_card()
         });
         let agent = build_http_agent(self.proxy.as_deref(), 10);
@@ -448,15 +626,11 @@ impl ServerConfig {
             .send_json(payload);
     }
 
-    pub fn report_to_board(&self) {
-        let (Some(url), Some(token)) = (&self.board_url, &self.board_token) else {
-            return;
-        };
-
-        let Ok(entries) = fs::read_dir(&self.tasks_dir) else {
-            return;
-        };
-        let mut files: Vec<(SystemTime, PathBuf)> = entries
+    pub fn build_board_payload(&self) -> Value {
+        let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(&self.tasks_dir)
+            .ok()
+            .into_iter()
+            .flatten()
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
@@ -477,9 +651,20 @@ impl ServerConfig {
         let mut working_now: Option<String> = None;
 
         for (_, p) in files.into_iter().take(20) {
-            let Ok(raw) = fs::read_to_string(&p) else { continue };
-            let Ok(t) = serde_json::from_str::<TaskRecord>(&raw) else { continue };
-            let title: String = t.prompt.lines().next().unwrap_or("").chars().take(100).collect();
+            let Ok(raw) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(t) = serde_json::from_str::<TaskRecord>(&raw) else {
+                continue;
+            };
+            let title: String = t
+                .prompt
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(100)
+                .collect();
             let detail: String = t
                 .status
                 .message
@@ -511,16 +696,29 @@ impl ServerConfig {
             format!("bot2bot ({})", detected.join(", "))
         };
 
-        let payload = json!({
+        json!({
             "agent": {
                 "id": self.name.to_ascii_lowercase().replace(' ', "-"),
-                "name": self.name,
+                "name": self.effective_display_name(),
                 "role": role,
+                "scopes": self.scopes,
+                "platform": {
+                    "os": self.os,
+                    "arch": self.arch
+                },
                 "status": if working_now.is_some() { "working" } else { "online" },
                 "summary": working_now.unwrap_or_else(|| "Idle · waiting for A2A tasks".into())
             },
             "tasks": tasks
-        });
+        })
+    }
+
+    pub fn report_to_board(&self) {
+        let (Some(url), Some(token)) = (&self.board_url, &self.board_token) else {
+            return;
+        };
+
+        let payload = self.build_board_payload();
 
         let agent = build_http_agent(self.proxy.as_deref(), 12);
         let _ = agent
@@ -663,6 +861,7 @@ mod tests {
             "127.0.0.1".into(),
             18090,
             "UnitTest-Worker".into(),
+            Some("Friendly Test Worker".into()),
             vec!["ios-eye".into(), "visual-diff".into()],
             None,
             None,
@@ -787,5 +986,145 @@ mod tests {
         assert_eq!(rec.id, "legacy-01");
         assert!(rec.hub_task_id.is_none());
         assert!(rec.hub_callback_url.is_none());
+    }
+
+    #[test]
+    fn test_parse_hosts_and_default_advertise_url() {
+        assert_eq!(parse_hosts(""), vec!["127.0.0.1"]);
+        assert_eq!(parse_hosts(" , , "), vec!["127.0.0.1"]);
+        assert_eq!(
+            parse_hosts(" 127.0.0.1, 10.0.0.2 , 127.0.0.1 , 192.168.1.5 "),
+            vec!["127.0.0.1", "10.0.0.2", "192.168.1.5"]
+        );
+
+        assert_eq!(
+            default_advertise_url(&["127.0.0.1".into(), "10.0.0.2".into()], 8090),
+            "http://10.0.0.2:8090/"
+        );
+        assert_eq!(
+            default_advertise_url(&["0.0.0.0".into(), "localhost".into(), "192.168.1.10".into()], 8091),
+            "http://192.168.1.10:8091/"
+        );
+        assert_eq!(
+            default_advertise_url(&["127.0.0.1".into(), "::1".into()], 8090),
+            "http://127.0.0.1:8090/"
+        );
+        assert_eq!(
+            default_advertise_url(&["::1".into()], 8090),
+            "http://[::1]:8090/"
+        );
+    }
+
+    #[test]
+    fn test_parse_env_file_content() {
+        let raw = r#"
+# Comment line
+   # Indented comment
+
+A2A_HOST=127.0.0.1,10.0.0.2
+export A2A_PORT=8091
+export   A2A_DISPLAY_NAME="MacBook Pro iOS"
+A2A_SCOPE='ios-eye,visual-diff'
+A2A_BOARD_URL=https://board.example.com/api/report
+A2A_EMPTY=""
+INVALID LINE WITHOUT EQUALS
+BAD KEY=ignored
+"#;
+        let parsed = parse_env_file_content(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ("A2A_HOST".into(), "127.0.0.1,10.0.0.2".into()),
+                ("A2A_PORT".into(), "8091".into()),
+                ("A2A_DISPLAY_NAME".into(), "MacBook Pro iOS".into()),
+                ("A2A_SCOPE".into(), "ios-eye,visual-diff".into()),
+                (
+                    "A2A_BOARD_URL".into(),
+                    "https://board.example.com/api/report".into()
+                ),
+                ("A2A_EMPTY".into(), "".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extract_env_file_arg() {
+        let args1: Vec<String> = ["bot2bot", "worker", "--env-file", "~/.config/bot2bot/w.env"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            extract_env_file_arg(&args1).as_deref(),
+            Some("~/.config/bot2bot/w.env")
+        );
+
+        let args2: Vec<String> = ["bot2bot", "hub", "--env-file=/etc/bot2bot/hub.env"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            extract_env_file_arg(&args2).as_deref(),
+            Some("/etc/bot2bot/hub.env")
+        );
+
+        // Should skip preloading for `service` subcommand
+        let args3: Vec<String> = [
+            "bot2bot",
+            "service",
+            "install",
+            "worker",
+            "--env-file",
+            "~/.config/bot2bot/worker.env",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(extract_env_file_arg(&args3), None);
+    }
+
+    #[test]
+    fn test_agent_card_and_standalone_board_payload_rich_metadata() {
+        let (cfg, dir) = make_test_cfg("rich_meta", Some("echo {prompt}"));
+        let card = cfg.agent_card();
+        assert_eq!(card["name"], "UnitTest-Worker");
+        assert_eq!(card["displayName"], "Friendly Test Worker");
+        assert_eq!(card["platform"]["os"], std::env::consts::OS);
+        assert_eq!(card["platform"]["arch"], std::env::consts::ARCH);
+
+        let board = cfg.build_board_payload();
+        assert_eq!(board["agent"]["name"], "Friendly Test Worker");
+        assert_eq!(board["agent"]["scopes"], json!(["ios-eye", "visual-diff"]));
+        assert_eq!(board["agent"]["platform"]["os"], std::env::consts::OS);
+        assert_eq!(board["agent"]["platform"]["arch"], std::env::consts::ARCH);
+        assert_eq!(board["agent"]["status"], "online");
+
+        // Save a working task and confirm active_working_task_summary picks it up
+        let rec = TaskRecord {
+            id: "work-01".into(),
+            runner: "custom".into(),
+            created_at: "2026-12-17T12:00:00+0800".into(),
+            updated_at: "2026-12-17T12:00:00+0800".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            prompt: "Run visual diff check\nsecond line".into(),
+            status: TaskStatus {
+                state: "working".into(),
+                message: None,
+            },
+            hub_task_id: None,
+            hub_callback_url: None,
+        };
+        cfg.save_task(&rec).unwrap();
+        assert_eq!(
+            cfg.active_working_task_summary().as_deref(),
+            Some("work-01: Run visual diff check")
+        );
+        let board_working = cfg.build_board_payload();
+        assert_eq!(board_working["agent"]["status"], "working");
+        assert_eq!(
+            board_working["agent"]["summary"],
+            "work-01: Run visual diff check"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

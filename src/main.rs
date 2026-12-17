@@ -1,22 +1,25 @@
 mod hub;
 mod runner;
+mod service;
 mod state;
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Local;
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::hub::{HubConfig, run_hub_server, run_submit_cli};
-use crate::runner::{split_simple_args, validate_runner};
+use crate::runner::{expand_tilde, split_simple_args, validate_runner};
+use crate::service::{ServiceArgs, run_service_cli};
 use crate::state::{
-    ServerConfig, TaskRecord, TaskStatus, VERSION, generate_task_id, is_valid_task_id,
-    parse_csv_list,
+    ServerConfig, TaskRecord, TaskStatus, VERSION, extract_env_file_arg, format_bind_addr,
+    generate_task_id, is_valid_task_id, parse_csv_list, parse_env_file_content,
 };
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
@@ -45,11 +48,17 @@ enum Commands {
     Hub(HubArgs),
     /// Submit a cross-project task to a running Hub (AI-Native, supports --json)
     Submit(SubmitArgs),
+    /// Install, uninstall, or inspect user-level background services (launchd / systemd --user)
+    Service(ServiceArgs),
 }
 
 #[derive(ClapArgs, Debug, Clone)]
 struct WorkerArgs {
-    /// Bind IP (strongly recommended: 127.0.0.1 or WireGuard/LAN private IP)
+    /// Optional path to KEY=VALUE env file loaded on startup (existing env vars take precedence)
+    #[arg(long, env = "A2A_ENV_FILE")]
+    env_file: Option<String>,
+
+    /// Bind IP(s), comma-separated (e.g. "127.0.0.1,10.0.0.2"; additional hosts bind resiliently)
     #[arg(long, env = "A2A_HOST", default_value = "127.0.0.1")]
     host: String,
 
@@ -57,9 +66,13 @@ struct WorkerArgs {
     #[arg(long, env = "A2A_PORT", default_value_t = 8090)]
     port: u16,
 
-    /// Agent display name shown in agent-card.json, Hub registry and dashboard
+    /// Agent canonical name shown in agent-card.json, Hub registry and dashboard
     #[arg(long, env = "A2A_NAME", default_value = "bot2bot-Worker")]
     name: String,
+
+    /// Optional human-friendly display name shown in agent-card.json and dashboard
+    #[arg(long, env = "A2A_DISPLAY_NAME")]
+    display_name: Option<String>,
 
     /// Comma-separated scope tags advertised to Hub & agent-card.json (e.g. "ios-eye,visual-diff")
     #[arg(long, env = "A2A_SCOPE", default_value = "")]
@@ -112,7 +125,11 @@ struct WorkerArgs {
 
 #[derive(ClapArgs, Debug, Clone)]
 struct HubArgs {
-    /// Bind IP for Hub HTTP API (recommended: 127.0.0.1 or WireGuard/LAN private IP)
+    /// Optional path to KEY=VALUE env file loaded on startup (existing env vars take precedence)
+    #[arg(long, env = "A2A_ENV_FILE")]
+    env_file: Option<String>,
+
+    /// Bind IP(s) for Hub HTTP API, comma-separated (e.g. "127.0.0.1,10.0.0.2")
     #[arg(long, env = "A2A_HUB_HOST", default_value = "127.0.0.1")]
     host: String,
 
@@ -120,9 +137,13 @@ struct HubArgs {
     #[arg(long, env = "A2A_HUB_PORT", default_value_t = 8090)]
     port: u16,
 
-    /// Hub display name shown in agent-card.json and dashboard
+    /// Hub canonical name shown in agent-card.json and dashboard
     #[arg(long, env = "A2A_HUB_NAME", default_value = "bot2bot-Hub")]
     name: String,
+
+    /// Optional human-friendly display name for Hub shown in agent-card.json and dashboard
+    #[arg(long, env = "A2A_HUB_DISPLAY_NAME")]
+    display_name: Option<String>,
 
     /// Optional reachable Hub base URL used for worker callbacks (defaults to http://<host>:<port>/)
     #[arg(long, env = "A2A_HUB_ADVERTISE_URL")]
@@ -258,6 +279,11 @@ fn handle_get(url: &str, cfg: &ServerConfig) -> (u16, Value) {
                 "status": "ok",
                 "version": VERSION,
                 "name": cfg.name,
+                "displayName": cfg.effective_display_name(),
+                "platform": {
+                    "os": cfg.os,
+                    "arch": cfg.arch
+                },
                 "scopes": cfg.scopes,
                 "hubUrl": cfg.hub_url,
                 "defaultRunner": cfg.default_runner,
@@ -440,8 +466,16 @@ fn handle_post(url: &str, raw: &str, cfg: &Arc<ServerConfig>) -> (u16, Value) {
                 return rpc_error(500, rpc_id, -32000, e.to_string());
             }
 
-            let board_cfg = Arc::clone(cfg);
-            std::thread::spawn(move || board_cfg.report_to_board());
+            if cfg.board_url.is_some() && cfg.board_token.is_some() {
+                let board_cfg = Arc::clone(cfg);
+                std::thread::spawn(move || board_cfg.report_to_board());
+            }
+            if cfg.hub_url.is_some() {
+                let reg_cfg = Arc::clone(cfg);
+                std::thread::spawn(move || {
+                    let _ = reg_cfg.register_with_hub();
+                });
+            }
             cfg.spawn_task(task_id, prompt, runner, cwd);
 
             (
@@ -523,6 +557,7 @@ fn handle_request(mut req: Request, cfg: Arc<ServerConfig>) {
 }
 
 fn run_worker(args: WorkerArgs) -> Result<()> {
+    let _ = &args.env_file;
     let extra = split_simple_args(&args.extra_args);
     let scopes = parse_csv_list(&args.scope);
     let heartbeat_secs = args.heartbeat_secs.max(5);
@@ -531,6 +566,7 @@ fn run_worker(args: WorkerArgs) -> Result<()> {
         args.host,
         args.port,
         args.name,
+        args.display_name,
         scopes,
         args.hub,
         args.advertise_url,
@@ -544,21 +580,65 @@ fn run_worker(args: WorkerArgs) -> Result<()> {
         args.board_token,
     )?);
 
-    let addr = format!("{}:{}", cfg.host, cfg.port);
-    let server =
-        Server::http(&addr).map_err(|e| anyhow::anyhow!("Failed to bind {}: {}", addr, e))?;
+    let primary_addr = format_bind_addr(&cfg.hosts[0], cfg.port);
+    let server = Server::http(&primary_addr)
+        .map_err(|e| anyhow::anyhow!("Failed to bind {}: {}", primary_addr, e))?;
 
     let detected = cfg.available_runner_names();
     if let Some(hub_url) = &cfg.hub_url {
         println!(
-            "bot2bot v{} (Rust) worker '{}' listening on http://{} (runner: {}, detected: {:?}, scopes: {:?}, hub: {})",
-            VERSION, cfg.name, addr, cfg.default_runner, detected, cfg.scopes, hub_url
+            "bot2bot v{} (Rust) worker '{}' listening on http://{} (hosts: {:?}, advertise: {}, runner: {}, detected: {:?}, scopes: {:?}, hub: {})",
+            VERSION,
+            cfg.effective_display_name(),
+            primary_addr,
+            cfg.hosts,
+            cfg.advertise_url,
+            cfg.default_runner,
+            detected,
+            cfg.scopes,
+            hub_url
         );
     } else {
         println!(
-            "bot2bot v{} (Rust) listening on http://{} (default runner: {}, detected: {:?})",
-            VERSION, addr, cfg.default_runner, detected
+            "bot2bot v{} (Rust) listening on http://{} (hosts: {:?}, default runner: {}, detected: {:?})",
+            VERSION, primary_addr, cfg.hosts, cfg.default_runner, detected
         );
+    }
+
+    // Spawn resilient background listeners for each additional host in `--host`
+    for extra_host in cfg.hosts.iter().skip(1).cloned() {
+        let extra_cfg = Arc::clone(&cfg);
+        let port = cfg.port;
+        std::thread::spawn(move || {
+            let extra_addr = format_bind_addr(&extra_host, port);
+            let mut warned = false;
+            loop {
+                match Server::http(&extra_addr) {
+                    Ok(extra_server) => {
+                        warned = false;
+                        println!("[bot2bot] Bound additional listener on http://{}", extra_addr);
+                        for req in extra_server.incoming_requests() {
+                            let req_cfg = Arc::clone(&extra_cfg);
+                            std::thread::spawn(move || handle_request(req, req_cfg));
+                        }
+                        eprintln!(
+                            "[bot2bot] Additional listener {} stopped; retrying every 5s...",
+                            extra_addr
+                        );
+                    }
+                    Err(e) => {
+                        if !warned {
+                            eprintln!(
+                                "[bot2bot] Additional listener {} not ready ({}); retrying every 5s...",
+                                extra_addr, e
+                            );
+                            warned = true;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
     }
 
     if cfg.hub_url.is_some() {
@@ -592,10 +672,12 @@ fn run_worker(args: WorkerArgs) -> Result<()> {
 }
 
 fn run_hub(args: HubArgs) -> Result<()> {
+    let _ = &args.env_file;
     let hub = Arc::new(HubConfig::new(
         args.host,
         args.port,
         args.name,
+        args.display_name,
         args.advertise_url,
         args.state_dir,
         args.ai_router,
@@ -634,13 +716,61 @@ fn run_submit(args: SubmitArgs) -> Result<()> {
     )
 }
 
+fn should_preload_env_file(args: &[String]) -> bool {
+    if args.iter().skip(1).any(|a| {
+        matches!(a.as_str(), "-h" | "--help" | "-V" | "--version")
+    }) {
+        return false;
+    }
+    if let Some(first_pos) = args.iter().skip(1).find(|a| !a.starts_with('-'))
+        && matches!(first_pos.as_str(), "service" | "submit")
+    {
+        return false;
+    }
+    true
+}
+
+fn preload_env_file() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if !should_preload_env_file(&raw_args) {
+        return Ok(());
+    }
+    let env_file_raw = extract_env_file_arg(&raw_args).or_else(|| {
+        std::env::var("A2A_ENV_FILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let Some(raw_path) = env_file_raw else {
+        return Ok(());
+    };
+
+    let path = expand_tilde(&raw_path);
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read --env-file {}", path.display()))?;
+
+    let mut set_by_file = HashSet::new();
+    for (k, v) in parse_env_file_content(&content) {
+        if std::env::var_os(&k).is_none() || set_by_file.contains(&k) {
+            // SAFETY: Called once at the very start of main() before any threads are spawned.
+            unsafe {
+                std::env::set_var(&k, &v);
+            }
+            set_by_file.insert(k);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    preload_env_file()?;
     let cli = Cli::parse();
     match cli.command {
         None => run_worker(cli.worker),
         Some(Commands::Worker(w)) => run_worker(w),
         Some(Commands::Hub(h)) => run_hub(h),
         Some(Commands::Submit(s)) => run_submit(s),
+        Some(Commands::Service(svc)) => run_service_cli(svc),
     }
 }
 
@@ -663,6 +793,7 @@ mod tests {
                 "127.0.0.1".into(),
                 18090,
                 "Test-Worker".into(),
+                None,
                 vec!["ios-eye".into(), "visual-diff".into()],
                 None,
                 None,
@@ -783,7 +914,7 @@ mod tests {
             "--to",
             "ios-eye",
             "--callback-to",
-            "pobbot",
+            "notes-bot",
             "--json",
             "optimize visual-diff threshold",
         ])
@@ -792,11 +923,80 @@ mod tests {
             Some(Commands::Submit(s)) => {
                 assert_eq!(s.hub, "http://192.168.10.2:8090");
                 assert_eq!(s.to.as_deref(), Some("ios-eye"));
-                assert_eq!(s.callback_to.as_deref(), Some("pobbot"));
+                assert_eq!(s.callback_to.as_deref(), Some("notes-bot"));
                 assert!(s.json);
                 assert_eq!(s.prompt, vec!["optimize visual-diff threshold"]);
             }
             other => panic!("expected Submit subcommand, got {:?}", other),
+        }
+
+        // Service subcommands (install / uninstall / status)
+        let cli_svc_inst = Cli::try_parse_from([
+            "bot2bot",
+            "service",
+            "install",
+            "worker",
+            "--name",
+            "ios-eye",
+            "--env-file",
+            "~/.config/bot2bot/ios-eye.env",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match cli_svc_inst.command {
+            Some(Commands::Service(svc)) => match svc.action {
+                crate::service::ServiceAction::Install(a) => {
+                    assert_eq!(a.mode, crate::service::ServiceMode::Worker);
+                    assert_eq!(a.name.as_deref(), Some("ios-eye"));
+                    assert_eq!(a.env_file.as_deref(), Some("~/.config/bot2bot/ios-eye.env"));
+                    assert!(a.dry_run);
+                    assert!(a.json);
+                }
+                other => panic!("expected Service Install, got {:?}", other),
+            },
+            other => panic!("expected Service subcommand, got {:?}", other),
+        }
+
+        let cli_svc_status = Cli::try_parse_from([
+            "bot2bot",
+            "service",
+            "status",
+            "--name",
+            "hub",
+            "--json",
+        ])
+        .unwrap();
+        match cli_svc_status.command {
+            Some(Commands::Service(svc)) => match svc.action {
+                crate::service::ServiceAction::Status(a) => {
+                    assert_eq!(a.name.as_deref(), Some("hub"));
+                    assert!(a.json);
+                }
+                other => panic!("expected Service Status, got {:?}", other),
+            },
+            other => panic!("expected Service subcommand, got {:?}", other),
+        }
+
+        // Multi-host + display-name + env-file flags
+        let cli_multi = Cli::try_parse_from([
+            "bot2bot",
+            "hub",
+            "--host",
+            "127.0.0.1,10.0.0.2",
+            "--display-name",
+            "HomeLab Hub",
+            "--env-file",
+            "/tmp/hub.env",
+        ])
+        .unwrap();
+        match cli_multi.command {
+            Some(Commands::Hub(h)) => {
+                assert_eq!(h.host, "127.0.0.1,10.0.0.2");
+                assert_eq!(h.display_name.as_deref(), Some("HomeLab Hub"));
+                assert_eq!(h.env_file.as_deref(), Some("/tmp/hub.env"));
+            }
+            other => panic!("expected Hub subcommand, got {:?}", other),
         }
     }
 

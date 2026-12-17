@@ -14,8 +14,8 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::runner::{build_command, discover_available_runners, expand_tilde, validate_runner};
 use crate::state::{
-    VERSION, atomic_write_file, build_http_agent, generate_task_id, is_valid_task_id,
-    parse_csv_list,
+    VERSION, atomic_write_file, build_http_agent, default_advertise_url, format_bind_addr,
+    generate_task_id, is_valid_task_id, parse_csv_list, parse_hosts,
 };
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
@@ -58,9 +58,15 @@ impl HubTaskState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerEntry {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "displayName")]
+    pub display_name: Option<String>,
     pub url: String,
     #[serde(default)]
     pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     #[serde(default, rename = "defaultRunner")]
     pub default_runner: Option<String>,
     #[serde(default, rename = "availableRunners")]
@@ -70,6 +76,8 @@ pub struct WorkerEntry {
     #[serde(rename = "lastSeen")]
     pub last_seen: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "currentTask")]
+    pub current_task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "agentCard")]
     pub agent_card: Option<Value>,
 }
@@ -150,15 +158,23 @@ pub struct HubTaskRecord {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RegisterRequest {
     pub name: String,
+    #[serde(default, rename = "displayName", alias = "display_name")]
+    pub display_name: Option<String>,
     pub url: String,
     #[serde(default)]
     pub scopes: Vec<String>,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
     #[serde(default, rename = "defaultRunner", alias = "default_runner")]
     pub default_runner: Option<String>,
     #[serde(default, rename = "availableRunners", alias = "available_runners")]
     pub available_runners: Vec<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default, rename = "currentTask", alias = "current_task")]
+    pub current_task: Option<String>,
     #[serde(default, rename = "agentCard", alias = "agent_card")]
     pub agent_card: Option<Value>,
 }
@@ -519,9 +535,10 @@ pub fn parse_ai_router_response(
 }
 
 pub struct HubConfig {
-    pub host: String,
+    pub hosts: Vec<String>,
     pub port: u16,
     pub name: String,
+    pub display_name: Option<String>,
     pub advertise_url: String,
     pub state_dir: PathBuf,
     pub tasks_dir: PathBuf,
@@ -543,6 +560,7 @@ impl HubConfig {
         host: String,
         port: u16,
         name: String,
+        display_name: Option<String>,
         advertise_url: Option<String>,
         state_dir: String,
         ai_router: bool,
@@ -587,16 +605,23 @@ impl HubConfig {
             BTreeMap::new()
         };
 
+        let hosts = parse_hosts(&host);
+
+        let normalized_display_name = display_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let resolved_advertise = advertise_url
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty())
             .map(|u| if u.ends_with('/') { u } else { format!("{}/", u) })
-            .unwrap_or_else(|| format!("http://{}:{}/", host, port));
+            .unwrap_or_else(|| default_advertise_url(&hosts, port));
 
         Ok(Self {
-            host,
+            hosts,
             port,
             name,
+            display_name: normalized_display_name,
             advertise_url: resolved_advertise,
             state_dir: state_path,
             tasks_dir: tasks_path,
@@ -611,6 +636,20 @@ impl HubConfig {
             board_token,
             workers: Mutex::new(initial_workers),
         })
+    }
+
+    pub fn effective_display_name(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
+
+    pub fn trigger_board_report(self: &Arc<Self>) {
+        if self.board_url.is_some() && self.board_token.is_some() {
+            let board_hub = Arc::clone(self);
+            std::thread::spawn(move || board_hub.report_to_board());
+        }
     }
 
     pub fn register_worker(&self, req: RegisterRequest) -> Result<WorkerEntry> {
@@ -647,15 +686,36 @@ impl HubConfig {
             .filter(|s| matches!(s.as_str(), "online" | "working"))
             .unwrap_or_else(|| "online".to_string());
 
+        let display_name = req
+            .display_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let os = req
+            .os
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let arch = req
+            .arch
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let current_task = req
+            .current_task
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let entry = WorkerEntry {
             name: name.clone(),
+            display_name,
             url,
             scopes,
+            os,
+            arch,
             default_runner: req.default_runner,
             available_runners: req.available_runners,
             last_seen_epoch: now_epoch_secs(),
             last_seen: now_iso(),
             status,
+            current_task,
             agent_card: req.agent_card,
         };
 
@@ -730,6 +790,11 @@ impl HubConfig {
 
         json!({
             "name": self.name,
+            "displayName": self.effective_display_name(),
+            "platform": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH
+            },
             "description": format!(
                 "bot2bot Hub Coordinator & Scope Router ({} online worker(s), aiRouter={}).",
                 online_workers.len(),
@@ -1115,6 +1180,7 @@ impl HubConfig {
                 record.error = Some(reason.clone());
                 record.updated_at = now_iso();
                 let _ = self.save_task(&record);
+                self.trigger_board_report();
                 return (
                     422,
                     json!({
@@ -1131,6 +1197,7 @@ impl HubConfig {
                 record.error = Some(reason.clone());
                 record.updated_at = now_iso();
                 let _ = self.save_task(&record);
+                self.trigger_board_report();
                 return (
                     422,
                     json!({
@@ -1158,8 +1225,7 @@ impl HubConfig {
                 // Reload in case a very fast worker already posted `/hub/callback`.
                 if let Some(latest) = self.load_task(&record.id) {
                     if matches!(latest.state, HubTaskState::Completed | HubTaskState::Failed) {
-                        let board_hub = Arc::clone(self);
-                        std::thread::spawn(move || board_hub.report_to_board());
+                        self.trigger_board_report();
                         return (
                             200,
                             json!({
@@ -1179,8 +1245,7 @@ impl HubConfig {
                 record.updated_at = now_iso();
                 let _ = self.save_task(&record);
 
-                let board_hub = Arc::clone(self);
-                std::thread::spawn(move || board_hub.report_to_board());
+                self.trigger_board_report();
 
                 (
                     200,
@@ -1200,8 +1265,7 @@ impl HubConfig {
                 record.updated_at = now_iso();
                 let _ = self.save_task(&record);
 
-                let board_hub = Arc::clone(self);
-                std::thread::spawn(move || board_hub.report_to_board());
+                self.trigger_board_report();
 
                 (
                     502,
@@ -1277,8 +1341,7 @@ impl HubConfig {
             return (500, json!({ "error": e.to_string() }));
         }
 
-        let board_hub = Arc::clone(self);
-        std::thread::spawn(move || board_hub.report_to_board());
+        self.trigger_board_report();
 
         if let Some(cb_worker) = callback_target_worker {
             let hub = Arc::clone(self);
@@ -1359,15 +1422,27 @@ impl HubConfig {
             .send_json(rpc_body);
     }
 
-    pub fn report_to_board(&self) {
-        let (Some(url), Some(token)) = (&self.board_url, &self.board_token) else {
-            return;
+    pub fn build_board_payloads(&self) -> Vec<Value> {
+        self.build_board_payloads_at(now_epoch_secs())
+    }
+
+    pub fn build_board_payloads_at(&self, now_secs: u64) -> Vec<Value> {
+        let workers: Vec<WorkerEntry> = {
+            let guard = self.workers.lock().expect("workers mutex poisoned");
+            let mut out: Vec<WorkerEntry> = guard.values().cloned().collect();
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            out
         };
 
-        let workers = self.list_workers();
-        let online_count = workers.iter().filter(|w| w.status != "offline").count();
+        let total_count = workers.len();
+        let online_count = workers
+            .iter()
+            .filter(|w| w.effective_status(now_secs, self.worker_ttl_secs) != "offline")
+            .count();
+
         let tasks_records = self.list_tasks(20, None);
         let mut working_now: Option<String> = None;
+        let mut active_task_by_worker: BTreeMap<String, String> = BTreeMap::new();
 
         let tasks: Vec<Value> = tasks_records
             .into_iter()
@@ -1388,13 +1463,20 @@ impl HubConfig {
                     .chars()
                     .take(240)
                     .collect();
-                if t.state == HubTaskState::Working && working_now.is_none() {
-                    working_now = Some(format!(
-                        "{} -> {}: {}",
-                        t.id,
-                        t.routed_worker.as_deref().unwrap_or("?"),
-                        title
-                    ));
+                if t.state == HubTaskState::Working {
+                    if working_now.is_none() {
+                        working_now = Some(format!(
+                            "{} -> {}: {}",
+                            t.id,
+                            t.routed_worker.as_deref().unwrap_or("?"),
+                            title
+                        ));
+                    }
+                    if let Some(ref rw) = t.routed_worker {
+                        active_task_by_worker
+                            .entry(rw.to_lowercase())
+                            .or_insert_with(|| format!("{}: {}", t.id, title));
+                    }
                 }
                 json!({
                     "id": t.id,
@@ -1409,23 +1491,90 @@ impl HubConfig {
             })
             .collect();
 
-        let payload = json!({
+        let mut payloads = Vec::with_capacity(1 + workers.len());
+
+        // 1. Hub's own board payload (includes recent Hub tasks)
+        payloads.push(json!({
             "agent": {
                 "id": self.name.to_ascii_lowercase().replace(' ', "-"),
-                "name": self.name,
-                "role": format!("bot2bot hub ({} online worker(s))", online_count),
+                "name": self.effective_display_name(),
+                "role": format!("bot2bot Hub ({}/{} workers online)", online_count, total_count),
                 "status": if working_now.is_some() { "working" } else { "online" },
-                "summary": working_now.unwrap_or_else(|| format!("Hub online · {} worker(s)", online_count))
+                "summary": working_now.unwrap_or_else(|| format!("Hub online · {}/{} workers online", online_count, total_count))
             },
             "tasks": tasks
-        });
+        }));
 
+        // 2. One board payload per registered worker (Hub acts as single unified reporter)
+        for worker in &workers {
+            let eff_status = worker.effective_status(now_secs, self.worker_ttl_secs);
+            let display = worker
+                .display_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&worker.name);
+
+            let mut role_parts: Vec<String> = Vec::new();
+            match (&worker.os, &worker.arch) {
+                (Some(os), Some(arch)) => role_parts.push(format!("{}/{}", os, arch)),
+                (Some(os), None) => role_parts.push(os.clone()),
+                (None, Some(arch)) => role_parts.push(arch.clone()),
+                (None, None) => {}
+            }
+            if !worker.available_runners.is_empty() {
+                role_parts.push(worker.available_runners.join(", "));
+            } else if let Some(dr) = worker.default_runner.as_deref().filter(|s| !s.trim().is_empty()) {
+                role_parts.push(dr.to_string());
+            }
+            role_parts.push(worker.name.clone());
+            let role = role_parts.join(" · ");
+
+            let summary = if eff_status == "offline" {
+                format!("Offline · last seen {}", worker.last_seen)
+            } else if eff_status == "working" {
+                worker
+                    .current_task
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| active_task_by_worker.get(&worker.name.to_lowercase()).cloned())
+                    .unwrap_or_else(|| "Working on Hub task".to_string())
+            } else if !worker.scopes.is_empty() {
+                format!("Idle · scopes: {}", worker.scopes.join(", "))
+            } else {
+                "Idle · waiting for Hub tasks".to_string()
+            };
+
+            payloads.push(json!({
+                "agent": {
+                    "id": worker.name.to_ascii_lowercase().replace(' ', "-"),
+                    "name": display,
+                    "role": role,
+                    "scopes": worker.scopes,
+                    "status": eff_status,
+                    "summary": summary
+                },
+                "tasks": []
+            }));
+        }
+
+        payloads
+    }
+
+    pub fn report_to_board(&self) {
+        let (Some(url), Some(token)) = (&self.board_url, &self.board_token) else {
+            return;
+        };
+
+        let payloads = self.build_board_payloads();
         let agent = build_http_agent(self.proxy.as_deref(), 12);
-        let _ = agent
-            .post(url)
-            .set("Authorization", &format!("Bearer {}", token))
-            .set("User-Agent", &format!("bot2bot-hub/{}", VERSION))
-            .send_json(payload);
+        for payload in payloads {
+            let _ = agent
+                .post(url)
+                .set("Authorization", &format!("Bearer {}", token))
+                .set("User-Agent", &format!("bot2bot-hub/{}", VERSION))
+                .send_json(payload);
+        }
     }
 }
 
@@ -1630,7 +1779,10 @@ pub fn handle_hub_post(url: &str, raw: &str, hub: &Arc<HubConfig>) -> (u16, Valu
         "/" => handle_hub_a2a_rpc(raw, hub),
         "/hub/register" => match serde_json::from_str::<RegisterRequest>(raw) {
             Ok(req) => match hub.register_worker(req) {
-                Ok(entry) => (200, json!({ "status": "ok", "worker": entry })),
+                Ok(entry) => {
+                    hub.trigger_board_report();
+                    (200, json!({ "status": "ok", "worker": entry }))
+                }
                 Err(e) => (400, json!({ "error": e.to_string() })),
             },
             Err(e) => (400, json!({ "error": format!("Invalid register payload: {}", e) })),
@@ -1695,14 +1847,17 @@ fn handle_hub_request(mut req: Request, hub: Arc<HubConfig>) {
 }
 
 pub fn run_hub_server(hub: Arc<HubConfig>) -> Result<()> {
-    let addr = format!("{}:{}", hub.host, hub.port);
-    let server =
-        Server::http(&addr).map_err(|e| anyhow::anyhow!("Failed to bind Hub {}: {}", addr, e))?;
+    let primary_addr = format_bind_addr(&hub.hosts[0], hub.port);
+    let server = Server::http(&primary_addr)
+        .map_err(|e| anyhow::anyhow!("Failed to bind Hub {}: {}", primary_addr, e))?;
 
     println!(
-        "bot2bot v{} Hub listening on http://{} (state: {}, ai-router: {}, router-runner: {})",
+        "bot2bot v{} Hub '{}' listening on http://{} (hosts: {:?}, advertise: {}, state: {}, ai-router: {}, router-runner: {})",
         VERSION,
-        addr,
+        hub.effective_display_name(),
+        primary_addr,
+        hub.hosts,
+        hub.advertise_url,
         hub.state_dir.display(),
         hub.ai_router,
         if hub.ai_router {
@@ -1711,6 +1866,42 @@ pub fn run_hub_server(hub: Arc<HubConfig>) -> Result<()> {
             "disabled"
         }
     );
+
+    // Spawn resilient background listeners for each additional host in `--host`
+    for extra_host in hub.hosts.iter().skip(1).cloned() {
+        let extra_hub = Arc::clone(&hub);
+        let port = hub.port;
+        std::thread::spawn(move || {
+            let extra_addr = format_bind_addr(&extra_host, port);
+            let mut warned = false;
+            loop {
+                match Server::http(&extra_addr) {
+                    Ok(extra_server) => {
+                        warned = false;
+                        println!("[bot2bot-hub] Bound additional listener on http://{}", extra_addr);
+                        for req in extra_server.incoming_requests() {
+                            let req_hub = Arc::clone(&extra_hub);
+                            std::thread::spawn(move || handle_hub_request(req, req_hub));
+                        }
+                        eprintln!(
+                            "[bot2bot-hub] Additional listener {} stopped; retrying every 5s...",
+                            extra_addr
+                        );
+                    }
+                    Err(e) => {
+                        if !warned {
+                            eprintln!(
+                                "[bot2bot-hub] Additional listener {} not ready ({}); retrying every 5s...",
+                                extra_addr, e
+                            );
+                            warned = true;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+    }
 
     if hub.board_url.is_some() && hub.board_token.is_some() {
         let hb_hub = Arc::clone(&hub);
@@ -1835,13 +2026,17 @@ mod tests {
     fn mk_worker(name: &str, url: &str, scopes: &[&str], last_seen_epoch: u64) -> WorkerEntry {
         WorkerEntry {
             name: name.into(),
+            display_name: None,
             url: url.into(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
             default_runner: Some("custom".into()),
             available_runners: vec!["custom".into()],
             last_seen_epoch,
             last_seen: "2026-12-17T12:00:00+0800".into(),
             status: "online".into(),
+            current_task: None,
             agent_card: None,
         }
     }
@@ -1858,6 +2053,7 @@ mod tests {
                 "127.0.0.1".into(),
                 18090,
                 "Test-Hub".into(),
+                Some("HomeLab Hub".into()),
                 None,
                 dir.to_string_lossy().into_owned(),
                 false,
@@ -1878,7 +2074,7 @@ mod tests {
         let now = 1_000;
         let workers = vec![
             mk_worker("ios-eye", "http://127.0.0.1:8091/", &["ios-eye", "visual-diff"], now),
-            mk_worker("pobbot", "http://127.0.0.1:8092/", &["pobbot", "wechat"], now - 200),
+            mk_worker("notes-bot", "http://127.0.0.1:8092/", &["notes-bot", "wechat"], now - 200),
         ];
 
         // Online explicit target
@@ -1893,7 +2089,7 @@ mod tests {
         ));
 
         // Offline explicit target
-        let dec = route_l1(Some("pobbot"), &[], "anything", &workers, now, 90);
+        let dec = route_l1(Some("notes-bot"), &[], "anything", &workers, now, 90);
         assert!(matches!(
             dec,
             RouteDecision::NoMatch {
@@ -1924,9 +2120,9 @@ mod tests {
                 now,
             ),
             mk_worker(
-                "pobbot",
+                "notes-bot",
                 "http://127.0.0.1:8092/",
-                &["pobbot", "wechat", "obsidian"],
+                &["notes-bot", "wechat", "obsidian"],
                 now,
             ),
             mk_worker(
@@ -1984,7 +2180,7 @@ mod tests {
         );
         assert!(matches!(
             dec,
-            RouteDecision::Matched { ref worker_name, .. } if worker_name == "pobbot"
+            RouteDecision::Matched { ref worker_name, .. } if worker_name == "notes-bot"
         ));
     }
 
@@ -2011,7 +2207,7 @@ mod tests {
         let now = 4_000;
         let workers = vec![
             mk_worker("ios-eye", "http://127.0.0.1:8091/", &["visual-diff"], now),
-            mk_worker("pobbot", "http://127.0.0.1:8092/", &["wechat"], now),
+            mk_worker("notes-bot", "http://127.0.0.1:8092/", &["wechat"], now),
         ];
 
         let raw_fenced = "```json\n{\"worker\": \"ios-eye\", \"reason\": \"matches iOS testing\"}\n```";
@@ -2033,14 +2229,22 @@ mod tests {
 
         let payload = json!({
             "name": "ios-eye",
+            "displayName": "MacBook Pro iOS",
             "url": "http://127.0.0.1:18091",
             "scopes": ["ios-eye", "visual-diff", "ios-testing"],
+            "os": "macos",
+            "arch": "aarch64",
             "defaultRunner": "custom",
-            "availableRunners": ["custom"]
+            "availableRunners": ["custom"],
+            "currentTask": "task-1: visual diff check"
         });
         let (st, body) = handle_hub_post("/hub/register", &payload.to_string(), &hub);
         assert_eq!(st, 200);
         assert_eq!(body["worker"]["name"], "ios-eye");
+        assert_eq!(body["worker"]["displayName"], "MacBook Pro iOS");
+        assert_eq!(body["worker"]["os"], "macos");
+        assert_eq!(body["worker"]["arch"], "aarch64");
+        assert_eq!(body["worker"]["currentTask"], "task-1: visual diff check");
         assert_eq!(body["worker"]["url"], "http://127.0.0.1:18091/");
 
         // GET /hub/workers returns registered worker
@@ -2052,6 +2256,7 @@ mod tests {
         let (st, card) = handle_hub_get("/.well-known/agent-card.json", &hub);
         assert_eq!(st, 200);
         assert_eq!(card["mode"], "hub");
+        assert_eq!(card["displayName"], "HomeLab Hub");
         assert_eq!(card["aiRouter"], false);
         assert!(
             card["scopes"]
@@ -2062,11 +2267,12 @@ mod tests {
         );
         assert_eq!(card["skills"].as_array().unwrap().len(), 1);
 
-        // Reloading Hub from same state_dir preserves workers.json
+        // Reloading Hub from same state_dir preserves workers.json including new metadata
         let reloaded = HubConfig::new(
             "127.0.0.1".into(),
             18090,
             "Test-Hub".into(),
+            None,
             None,
             dir.to_string_lossy().into_owned(),
             false,
@@ -2078,7 +2284,14 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(reloaded.list_workers().len(), 1);
+        let reloaded_workers = reloaded.list_workers();
+        assert_eq!(reloaded_workers.len(), 1);
+        assert_eq!(
+            reloaded_workers[0].display_name.as_deref(),
+            Some("MacBook Pro iOS")
+        );
+        assert_eq!(reloaded_workers[0].os.as_deref(), Some("macos"));
+        assert_eq!(reloaded_workers[0].arch.as_deref(), Some("aarch64"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2091,7 +2304,7 @@ mod tests {
         let submit_payload = json!({
             "id": "hub-t-01",
             "prompt": "fix visual-diff",
-            "callbackTo": "pobbot"
+            "callbackTo": "notes-bot"
         });
         let (st, body) = handle_hub_post("/hub/submit", &submit_payload.to_string(), &hub);
         assert_eq!(st, 422);
@@ -2109,7 +2322,7 @@ mod tests {
             prompt: "optimize visual-diff".into(),
             target: Some("ios-eye".into()),
             tags: vec!["visual-diff".into()],
-            callback_to: Some("pobbot".into()),
+            callback_to: Some("notes-bot".into()),
             runner: None,
             cwd: None,
             routed_worker: Some("ios-eye".into()),
@@ -2143,6 +2356,160 @@ mod tests {
         let arr = list_resp["tasks"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["id"], "hub-t-02");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_worker_entry_v030_backward_compat_deserialization() {
+        let legacy_json = r#"{
+            "name": "legacy-worker",
+            "url": "http://127.0.0.1:8091/",
+            "scopes": ["rust"],
+            "defaultRunner": "claude",
+            "availableRunners": ["claude"],
+            "lastSeenEpoch": 1000,
+            "lastSeen": "2026-12-17T12:00:00+0800",
+            "status": "online"
+        }"#;
+        let entry: WorkerEntry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(entry.name, "legacy-worker");
+        assert!(entry.display_name.is_none());
+        assert!(entry.os.is_none());
+        assert!(entry.arch.is_none());
+        assert!(entry.current_task.is_none());
+    }
+
+    #[test]
+    fn test_build_board_payloads_hub_and_online_working_offline_workers() {
+        let (hub, dir) = test_hub("board_payloads");
+        let now = 10_000u64;
+
+        {
+            let mut guard = hub.workers.lock().unwrap();
+            // 1. Online idle worker with scopes
+            guard.insert(
+                "alpha-worker".into(),
+                WorkerEntry {
+                    name: "alpha-worker".into(),
+                    display_name: Some("Alpha Builder".into()),
+                    url: "http://10.0.0.2:8091/".into(),
+                    scopes: vec!["rust".into(), "cli".into()],
+                    os: Some("linux".into()),
+                    arch: Some("x86_64".into()),
+                    default_runner: Some("claude".into()),
+                    available_runners: vec!["agy".into(), "claude".into()],
+                    last_seen_epoch: now - 10,
+                    last_seen: "2026-12-17T12:00:00+0800".into(),
+                    status: "online".into(),
+                    current_task: None,
+                    agent_card: None,
+                },
+            );
+            // 2. Working worker
+            guard.insert(
+                "macbook-pro-ios".into(),
+                WorkerEntry {
+                    name: "macbook-pro-ios".into(),
+                    display_name: Some("MacBook Pro iOS".into()),
+                    url: "http://10.0.0.3:8091/".into(),
+                    scopes: vec!["ios-eye".into()],
+                    os: Some("macos".into()),
+                    arch: Some("aarch64".into()),
+                    default_runner: Some("agy".into()),
+                    available_runners: vec!["agy".into()],
+                    last_seen_epoch: now - 5,
+                    last_seen: "2026-12-17T12:00:05+0800".into(),
+                    status: "working".into(),
+                    current_task: Some("task-42: run UI snapshot diff".into()),
+                    agent_card: None,
+                },
+            );
+            // 3. Offline worker (last_seen_epoch older than TTL=90)
+            guard.insert(
+                "stale-node".into(),
+                WorkerEntry {
+                    name: "stale-node".into(),
+                    display_name: None,
+                    url: "http://10.0.0.4:8091/".into(),
+                    scopes: vec![],
+                    os: Some("linux".into()),
+                    arch: Some("aarch64".into()),
+                    default_runner: Some("codex".into()),
+                    available_runners: vec![],
+                    last_seen_epoch: now - 300,
+                    last_seen: "2026-12-17T11:55:00+0800".into(),
+                    status: "online".into(),
+                    current_task: None,
+                    agent_card: None,
+                },
+            );
+        }
+
+        // Save one working Hub task
+        let task = HubTaskRecord {
+            id: "hub-work-1".into(),
+            prompt: "Run iOS snapshot suite".into(),
+            target: Some("macbook-pro-ios".into()),
+            tags: vec!["ios-eye".into()],
+            callback_to: None,
+            runner: None,
+            cwd: None,
+            routed_worker: Some("macbook-pro-ios".into()),
+            routing_reason: Some("Explicit".into()),
+            routing_level: Some("L1-explicit".into()),
+            worker_task_id: Some("hub-work-1".into()),
+            state: HubTaskState::Working,
+            summary: None,
+            output: None,
+            error: None,
+            callback_dispatched: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        hub.save_task(&task).unwrap();
+
+        let payloads = hub.build_board_payloads_at(now);
+        assert_eq!(payloads.len(), 4);
+
+        // Hub payload
+        let hub_p = &payloads[0];
+        assert_eq!(hub_p["agent"]["id"], "test-hub");
+        assert_eq!(hub_p["agent"]["name"], "HomeLab Hub");
+        assert_eq!(hub_p["agent"]["role"], "bot2bot Hub (2/3 workers online)");
+        assert_eq!(hub_p["agent"]["status"], "working");
+        assert_eq!(hub_p["tasks"].as_array().unwrap().len(), 1);
+
+        // Alpha (online idle)
+        let alpha_p = &payloads[1];
+        assert_eq!(alpha_p["agent"]["id"], "alpha-worker");
+        assert_eq!(alpha_p["agent"]["name"], "Alpha Builder");
+        assert_eq!(alpha_p["agent"]["role"], "linux/x86_64 · agy, claude · alpha-worker");
+        assert_eq!(alpha_p["agent"]["scopes"], json!(["rust", "cli"]));
+        assert_eq!(alpha_p["agent"]["status"], "online");
+        assert_eq!(alpha_p["agent"]["summary"], "Idle · scopes: rust, cli");
+        assert_eq!(alpha_p["tasks"].as_array().unwrap().len(), 0);
+
+        // MacBook Pro iOS (working)
+        let mac_p = &payloads[2];
+        assert_eq!(mac_p["agent"]["id"], "macbook-pro-ios");
+        assert_eq!(mac_p["agent"]["name"], "MacBook Pro iOS");
+        assert_eq!(mac_p["agent"]["role"], "macos/aarch64 · agy · macbook-pro-ios");
+        assert_eq!(mac_p["agent"]["status"], "working");
+        assert_eq!(mac_p["agent"]["summary"], "task-42: run UI snapshot diff");
+        assert_eq!(mac_p["tasks"].as_array().unwrap().len(), 0);
+
+        // Stale node (offline due to TTL)
+        let stale_p = &payloads[3];
+        assert_eq!(stale_p["agent"]["id"], "stale-node");
+        assert_eq!(stale_p["agent"]["name"], "stale-node");
+        assert_eq!(stale_p["agent"]["role"], "linux/aarch64 · codex · stale-node");
+        assert_eq!(stale_p["agent"]["status"], "offline");
+        assert_eq!(
+            stale_p["agent"]["summary"],
+            "Offline · last seen 2026-12-17T11:55:00+0800"
+        );
+        assert_eq!(stale_p["tasks"].as_array().unwrap().len(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
