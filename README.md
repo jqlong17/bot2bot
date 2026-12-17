@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/banner.jpg" alt="bot2bot — Multi-Bot A2A Collaboration & Scope-Routed Hub" width="100%" />
+  <img src="./assets/bot2bot-banner.jpg" alt="bot2bot — Multi-Bot A2A Collaboration & Scope-Routed Hub" width="100%" />
 </p>
 
 # bot2bot
