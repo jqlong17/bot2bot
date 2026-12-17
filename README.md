@@ -9,11 +9,11 @@
 </p>
 
 > **一行命令，把任意 AI Coding CLI（Antigravity / Claude Code / Codex / Gemini CLI / 自定义命令）变成标准 A2A（Agent-to-Agent）协作节点。**  
-> 纯 Python 3 标准库实现，**零第三方依赖**，天然支持内网 WireGuard 安全部署 + Cloudflare Workers 免费只读进度大看板。
+> **纯 Rust 单文件编译，零运行依赖**（Linux / macOS / Windows 全平台下载即跑，连 Python 都不用装），天然支持内网 WireGuard 安全部署 + Cloudflare Workers 免费只读进度大看板。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](https://www.python.org/)
-[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)]()
+[![Rust](https://img.shields.io/badge/Made%20with-Rust-orange.svg)](https://www.rust-lang.org/)
+[![Platforms](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-brightgreen.svg)](https://github.com/jqlong17/cli2a2a/releases)
 
 ---
 
@@ -45,13 +45,15 @@
 
 ## 快速开始（1 分钟跑通）
 
-### 1. 启动 A2A Worker（无需 `pip install`，零依赖）
+### 1. 下载单文件二进制（推荐）或源码编译
+前往 [Releases](https://github.com/jqlong17/cli2a2a/releases) 下载对应平台单文件（**Linux x86_64** / **macOS ARM64** / **Windows x86_64 `.exe`**），解压即可运行；或从源码编译：
 ```bash
 git clone https://github.com/jqlong17/cli2a2a.git
 cd cli2a2a
+cargo build --release
 
 # 强烈建议只绑定在内网 / WireGuard IP（例如 10.77.0.1），不要暴露到公网
-python3 cli2a2a.py \
+./target/release/cli2a2a \
   --host 127.0.0.1 \
   --port 8090 \
   --name "Home-Worker" \

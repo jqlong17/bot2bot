@@ -1,0 +1,28 @@
+[package]
+name = "cli2a2a"
+version = "0.2.0"
+edition = "2024"
+description = "Turn any AI Coding CLI (agy / claude / codex / gemini / custom) into a standard A2A (Agent-to-Agent) worker — single Rust binary with zero runtime dependencies"
+license = "MIT"
+repository = "https://github.com/jqlong17/cli2a2a"
+keywords = ["a2a", "ai-agent", "cli", "homelab", "rust"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "cli2a2a"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+ureq = { version = "2", features = ["json"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

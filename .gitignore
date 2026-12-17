@@ -1,5 +1,6 @@
-__pycache__/
-*.pyc
+/target
 .DS_Store
 .wrangler/
 node_modules/
+__pycache__/
+*.pyc

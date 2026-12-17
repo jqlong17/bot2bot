@@ -9,11 +9,11 @@
 </p>
 
 > **Turn any AI Coding CLI (Antigravity / Claude Code / Codex / Gemini CLI / Custom) into a standard A2A (Agent-to-Agent) worker in 1 minute.**  
-> Pure Python 3 standard library, **zero third-party dependencies**, built for private WireGuard HomeLabs with an optional free Cloudflare Workers read-only progress dashboard.
+> **Single Rust binary, zero runtime dependencies** (Linux / macOS / Windows), built for private WireGuard HomeLabs with an optional free Cloudflare Workers read-only progress dashboard.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](https://www.python.org/)
-[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)]()
+[![Rust](https://img.shields.io/badge/Made%20with-Rust-orange.svg)](https://www.rust-lang.org/)
+[![Platforms](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-brightgreen.svg)](https://github.com/jqlong17/cli2a2a/releases)
 
 ---
 
@@ -32,12 +32,15 @@
 
 ## Quick Start
 
+Download a prebuilt single binary for **Linux x86_64**, **macOS ARM64**, or **Windows x86_64 (`.exe`)** from [Releases](https://github.com/jqlong17/cli2a2a/releases), or build from source:
+
 ```bash
 git clone https://github.com/jqlong17/cli2a2a.git
 cd cli2a2a
+cargo build --release
 
 # Recommended: bind strictly to localhost or a WireGuard/Tailscale private IP
-python3 cli2a2a.py --host 127.0.0.1 --port 8090 --name "Home-Worker" --runner auto
+./target/release/cli2a2a --host 127.0.0.1 --port 8090 --name "Home-Worker" --runner auto
 ```
 
 Inspect the standard A2A Agent Card:
