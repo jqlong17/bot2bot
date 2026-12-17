@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -10,9 +11,37 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::runner::{build_command, discover_available_runners, expand_tilde, runner_label};
+use crate::runner::{
+    build_command, discover_available_runners, expand_tilde, runner_label, validate_runner,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a collision-resistant task ID using epoch millis + atomic counter.
+pub fn generate_task_id() -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("task-{}-{}", ts, seq)
+}
+
+/// Strictly validate task IDs so filename mapping is 1-to-1 and immune to path traversal or collision.
+pub fn is_valid_task_id(task_id: &str) -> bool {
+    if task_id.is_empty() || task_id.len() > 64 {
+        return false;
+    }
+    if task_id.starts_with('.') || task_id.contains("..") {
+        return false;
+    }
+    task_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskPart {
@@ -90,6 +119,8 @@ impl ServerConfig {
             runner_arg
         };
 
+        validate_runner(&default_runner, custom_cmd.as_deref())?;
+
         let tasks_path = expand_tilde(&tasks_dir);
         fs::create_dir_all(&tasks_path)?;
 
@@ -155,27 +186,65 @@ impl ServerConfig {
         })
     }
 
-    pub fn task_path(&self, task_id: &str) -> PathBuf {
-        let safe: String = task_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .take(64)
-            .collect();
-        let name = if safe.is_empty() { "task" } else { &safe };
-        self.tasks_dir.join(format!("{}.json", name))
+    pub fn available_runner_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.available_runners.keys().cloned().collect();
+        if self.custom_cmd.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && !names.iter().any(|r| r == "custom")
+        {
+            names.push("custom".to_string());
+        }
+        names
+    }
+
+    pub fn resolve_work_dir(&self, requested_cwd: Option<&str>) -> PathBuf {
+        if let Some(raw) = requested_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = expand_tilde(raw);
+            if p.is_dir() {
+                return p;
+            }
+        }
+        if self.default_cwd.is_dir() {
+            return self.default_cwd.clone();
+        }
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    pub fn task_path(&self, task_id: &str) -> Option<PathBuf> {
+        if !is_valid_task_id(task_id) {
+            return None;
+        }
+        Some(self.tasks_dir.join(format!("{}.json", task_id)))
     }
 
     pub fn save_task(&self, task: &TaskRecord) -> Result<()> {
-        let path = self.task_path(&task.id);
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(task)?)?;
-        fs::rename(&tmp, &path)?;
+        let path = self
+            .task_path(&task.id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid task id: {}", task.id))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .tasks_dir
+            .join(format!(".{}.{}.{}.tmp", task.id, std::process::id(), seq));
+        let data = serde_json::to_string_pretty(task)?;
+        if let Err(e) = fs::write(&tmp, data) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
     pub fn load_task(&self, task_id: &str) -> Option<TaskRecord> {
-        let raw = fs::read_to_string(self.task_path(task_id)).ok()?;
-        serde_json::from_str(&raw).ok()
+        let path = self.task_path(task_id)?;
+        let raw = fs::read_to_string(path).ok()?;
+        let record: TaskRecord = serde_json::from_str(&raw).ok()?;
+        if record.id == task_id {
+            Some(record)
+        } else {
+            None
+        }
     }
 
     pub fn list_tasks(&self, limit: usize) -> Vec<Value> {
@@ -313,14 +382,7 @@ impl ServerConfig {
                 return;
             };
 
-            let work_dir = {
-                let p = expand_tilde(&cwd);
-                if p.is_dir() {
-                    p
-                } else {
-                    cfg.default_cwd.clone()
-                }
-            };
+            let work_dir = cfg.resolve_work_dir(Some(&cwd));
 
             let result = (|| -> Result<(bool, String)> {
                 let (bin, args) = build_command(
@@ -422,5 +484,118 @@ impl ServerConfig {
             let _ = cfg.save_task(&task);
             cfg.report_to_board();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn make_test_cfg(suffix: &str, custom_cmd: Option<&str>) -> (ServerConfig, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "cli2a2a_state_test_{}_{}",
+            std::process::id(),
+            suffix
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let tasks_dir = dir.join("tasks");
+        let cfg = ServerConfig::new(
+            "127.0.0.1".into(),
+            18090,
+            "UnitTest-Worker".into(),
+            if custom_cmd.is_some() {
+                "custom".into()
+            } else {
+                "auto".into()
+            },
+            custom_cmd.map(|s| s.to_string()),
+            vec![],
+            dir.to_string_lossy().into_owned(),
+            tasks_dir.to_string_lossy().into_owned(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        (cfg, dir)
+    }
+
+    #[test]
+    fn test_is_valid_task_id() {
+        assert!(is_valid_task_id("demo-01"));
+        assert!(is_valid_task_id("task_123.v1"));
+        assert!(is_valid_task_id("A"));
+        assert!(is_valid_task_id(&"a".repeat(64)));
+
+        assert!(!is_valid_task_id(""));
+        assert!(!is_valid_task_id(&"a".repeat(65)));
+        assert!(!is_valid_task_id("!!!"));
+        assert!(!is_valid_task_id("???"));
+        assert!(!is_valid_task_id("../evil"));
+        assert!(!is_valid_task_id("foo/bar"));
+        assert!(!is_valid_task_id("foo..bar"));
+        assert!(!is_valid_task_id(".hidden"));
+        assert!(!is_valid_task_id("with space"));
+    }
+
+    #[test]
+    fn test_generate_task_id_unique() {
+        let mut seen = HashSet::new();
+        for _ in 0..200 {
+            let id = generate_task_id();
+            assert!(is_valid_task_id(&id));
+            assert!(seen.insert(id), "duplicate generated task id");
+        }
+    }
+
+    #[test]
+    fn test_save_load_and_reject_invalid_ids() {
+        let (cfg, dir) = make_test_cfg("save_load", Some("echo {prompt}"));
+        let rec = TaskRecord {
+            id: "qa-01".into(),
+            runner: "custom".into(),
+            created_at: "2026-12-17T12:00:00+0800".into(),
+            updated_at: "2026-12-17T12:00:00+0800".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            prompt: "hello".into(),
+            status: TaskStatus {
+                state: "working".into(),
+                message: None,
+            },
+        };
+        cfg.save_task(&rec).unwrap();
+
+        let loaded = cfg.load_task("qa-01").expect("should load saved task");
+        assert_eq!(loaded.id, "qa-01");
+        assert_eq!(loaded.prompt, "hello");
+
+        assert!(cfg.load_task("").is_none());
+        assert!(cfg.load_task("!!!").is_none());
+        assert!(cfg.load_task("../qa-01").is_none());
+
+        let mut bad = rec.clone();
+        bad.id = "!!!".into();
+        assert!(cfg.save_task(&bad).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_available_runner_names_includes_custom() {
+        let (cfg, dir) = make_test_cfg("custom_runners", Some("echo {prompt}"));
+        assert!(cfg.available_runner_names().contains(&"custom".to_string()));
+        let card = cfg.agent_card();
+        let skills = card["skills"].as_array().unwrap();
+        assert!(skills.iter().any(|s| s["id"] == "cli-custom"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_work_dir_fallback() {
+        let (cfg, dir) = make_test_cfg("cwd_fallback", Some("echo {prompt}"));
+        let resolved = cfg.resolve_work_dir(Some("/definitely/does/not/exist/cli2a2a"));
+        assert_eq!(resolved, dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

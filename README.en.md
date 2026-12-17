@@ -69,7 +69,7 @@ curl -X POST http://127.0.0.1:8090/ \
 
 ## Optional Read-Only Dashboard
 
-See `dashboard-worker/` for a ready-to-deploy Cloudflare Workers read-only status board. Pass `--board-url` and `--board-token` to `cli2a2a.py` to push heartbeats and task telemetry automatically while keeping your worker strictly inside your private network.
+See `dashboard-worker/` for a ready-to-deploy Cloudflare Workers read-only status board. Pass `--board-url` and `--board-token` to `cli2a2a` to push heartbeats and task telemetry automatically while keeping your worker strictly inside your private network.
 
 ## License
 

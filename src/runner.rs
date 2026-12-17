@@ -33,9 +33,31 @@ pub const BUILTIN_RUNNERS: &[BuiltinRunnerMeta] = &[
     },
 ];
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Pure-Rust PATH scanner (cross-platform Linux/macOS/Windows) with zero external crates.
 pub fn find_in_path(binary: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
+    find_in_path_var(binary, &path_var)
+}
+
+fn find_in_path_var(binary: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
     let candidates: Vec<String> = if cfg!(target_os = "windows") {
         vec![
             format!("{}.exe", binary),
@@ -47,10 +69,10 @@ pub fn find_in_path(binary: &str) -> Option<PathBuf> {
         vec![binary.to_string()]
     };
 
-    for dir in env::split_paths(&path_var) {
+    for dir in env::split_paths(path_var) {
         for cand in &candidates {
             let full = dir.join(cand);
-            if full.is_file() {
+            if is_executable_file(&full) {
                 return Some(full);
             }
         }
@@ -76,6 +98,25 @@ pub fn runner_label(name: &str) -> &'static str {
         .unwrap_or("Custom CLI Runner")
 }
 
+/// Validate that a runner name is supported and (for `custom`) has a non-empty command template.
+pub fn validate_runner(runner_name: &str, custom_cmd_template: Option<&str>) -> Result<()> {
+    if runner_name == "custom" {
+        let tpl = custom_cmd_template
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Custom runner selected but --custom-cmd / A2A_CUSTOM_CMD is unset")
+            })?;
+        if split_simple_args(tpl).is_empty() {
+            bail!("Empty custom command template");
+        }
+        return Ok(());
+    }
+    if BUILTIN_RUNNERS.iter().any(|m| m.name == runner_name) {
+        return Ok(());
+    }
+    bail!("Unsupported runner: {}", runner_name)
+}
+
 /// Build the executable program and argument list for the selected runner.
 pub fn build_command(
     runner_name: &str,
@@ -84,16 +125,11 @@ pub fn build_command(
     custom_cmd_template: Option<&str>,
     extra_args: &[String],
 ) -> Result<(String, Vec<String>)> {
+    validate_runner(runner_name, custom_cmd_template)?;
+
     if runner_name == "custom" {
-        let tpl = custom_cmd_template
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!("Custom runner selected but --custom-cmd / A2A_CUSTOM_CMD is unset")
-            })?;
+        let tpl = custom_cmd_template.expect("validated above");
         let parts = split_simple_args(tpl);
-        if parts.is_empty() {
-            bail!("Empty custom command template");
-        }
         let program = parts[0].clone();
         let mut args: Vec<String> = parts[1..]
             .iter()
@@ -206,5 +242,47 @@ mod tests {
         .unwrap();
         assert_eq!(bin, "my-cli");
         assert_eq!(args, vec!["--run", "write chapter 1"]);
+    }
+
+    #[test]
+    fn test_validate_runner() {
+        assert!(validate_runner("agy", None).is_ok());
+        assert!(validate_runner("claude", None).is_ok());
+        assert!(validate_runner("codex", None).is_ok());
+        assert!(validate_runner("gemini", None).is_ok());
+        assert!(validate_runner("custom", Some("echo {prompt}")).is_ok());
+        assert!(validate_runner("custom", None).is_err());
+        assert!(validate_runner("custom", Some("   ")).is_err());
+        assert!(validate_runner("unknown-cli", None).is_err());
+    }
+
+    #[test]
+    fn test_split_simple_args_quotes() {
+        assert_eq!(
+            split_simple_args(r#"my-cli --flag "hello world" 'single arg'"#),
+            vec!["my-cli", "--flag", "hello world", "single arg"]
+        );
+        assert!(split_simple_args("   ").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_in_path_requires_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("cli2a2a_path_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let non_exec = dir.join("fakecli");
+        std::fs::write(&non_exec, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(find_in_path_var("fakecli", dir.as_os_str()).is_none());
+
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_in_path_var("fakecli", dir.as_os_str()), Some(non_exec));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

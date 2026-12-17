@@ -99,12 +99,12 @@ curl -X POST http://127.0.0.1:8090/ \
 仓库内置了 `dashboard-worker/` 模板：
 1. 在 Cloudflare 创建 KV 命名空间并填入 `dashboard-worker/wrangler.example.jsonc`；
 2. 执行 `wrangler deploy` 并设置汇报密钥 `wrangler secret put REPORT_TOKEN`；
-3. 启动 `cli2a2a.py` 时加上 `--board-url https://a2a.example.com/api/report --board-token <TOKEN>`，即可自动定时向看板汇报在线心跳与所有任务进度。
+3. 启动 `cli2a2a` 时加上 `--board-url https://a2a.example.com/api/report --board-token <TOKEN>`，即可自动定时向看板汇报在线心跳与所有任务进度。
 
 ---
 
 ## 安全建议
-- **永远不要**把 `cli2a2a.py` 的派单端口直接暴露到公网，推荐仅监听在 **WireGuard / Tailscale 私网 IP** 或 `127.0.0.1`。
+- **永远不要**把 `cli2a2a` 的派单端口直接暴露到公网，推荐仅监听在 **WireGuard / Tailscale 私网 IP** 或 `127.0.0.1`。
 - 只读看板与派单接口严格分离，看板端仅开放 `GET` 展示，写入接口使用独立 Bearer Token 鉴权。
 
 ## 开源协议
