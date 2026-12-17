@@ -3,7 +3,7 @@ const HTML_PAGE = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>A2A Monitor · cli2a2a</title>
+  <title>A2A Monitor · bot2bot</title>
   <style>
     :root {
       --bg: #fafaf9;

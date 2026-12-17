@@ -270,7 +270,7 @@ mod tests {
     fn test_find_in_path_requires_executable_bit() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("cli2a2a_path_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bot2bot_path_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

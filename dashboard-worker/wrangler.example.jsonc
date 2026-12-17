@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "cli2a2a-board",
+  "name": "bot2bot-board",
   "main": "src/index.js",
   "compatibility_date": "2026-12-17",
   "observability": {

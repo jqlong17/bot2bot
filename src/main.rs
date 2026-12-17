@@ -1,3 +1,4 @@
+mod hub;
 mod runner;
 mod state;
 
@@ -7,26 +8,47 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Local;
-use clap::Parser;
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+use crate::hub::{HubConfig, run_hub_server, run_submit_cli};
 use crate::runner::{split_simple_args, validate_runner};
 use crate::state::{
     ServerConfig, TaskRecord, TaskStatus, VERSION, generate_task_id, is_valid_task_id,
+    parse_csv_list,
 };
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 const DEFAULT_TASK_LIMIT: usize = 20;
 const MAX_TASK_LIMIT: usize = 100;
 
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(
-    name = "cli2a2a",
+    name = "bot2bot",
     version,
-    about = "Turn any AI Coding CLI (agy / claude / codex / gemini / custom) into a standard A2A worker"
+    about = "bot2bot (formerly cli2a2a) — Turn any AI Coding CLI (agy / claude / codex / gemini / custom) into a standard A2A worker or Scope-routed Hub"
 )]
-struct Args {
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    #[command(flatten)]
+    worker: WorkerArgs,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run an A2A worker node (standalone Mode 1, or attach to a Hub with --hub)
+    Worker(WorkerArgs),
+    /// Run the optional Hub coordinator (Scope Registry, Task Pool, L1/L2 Router & Callbacks)
+    Hub(HubArgs),
+    /// Submit a cross-project task to a running Hub (AI-Native, supports --json)
+    Submit(SubmitArgs),
+}
+
+#[derive(ClapArgs, Debug, Clone)]
+struct WorkerArgs {
     /// Bind IP (strongly recommended: 127.0.0.1 or WireGuard/LAN private IP)
     #[arg(long, env = "A2A_HOST", default_value = "127.0.0.1")]
     host: String,
@@ -35,9 +57,25 @@ struct Args {
     #[arg(long, env = "A2A_PORT", default_value_t = 8090)]
     port: u16,
 
-    /// Agent display name shown in agent-card.json and dashboard
-    #[arg(long, env = "A2A_NAME", default_value = "Home-A2A-Worker")]
+    /// Agent display name shown in agent-card.json, Hub registry and dashboard
+    #[arg(long, env = "A2A_NAME", default_value = "bot2bot-Worker")]
     name: String,
+
+    /// Comma-separated scope tags advertised to Hub & agent-card.json (e.g. "ios-eye,visual-diff")
+    #[arg(long, env = "A2A_SCOPE", default_value = "")]
+    scope: String,
+
+    /// Optional Hub URL to attach this worker to (enables Mode 2 Hub-Worker collaboration)
+    #[arg(long, env = "A2A_HUB")]
+    hub: Option<String>,
+
+    /// Optional reachable base URL advertised to Hub & agent-card.json (defaults to http://<host>:<port>/)
+    #[arg(long, env = "A2A_ADVERTISE_URL")]
+    advertise_url: Option<String>,
+
+    /// Heartbeat interval in seconds when attached to a Hub
+    #[arg(long, env = "A2A_HEARTBEAT_SECS", default_value_t = 30)]
+    heartbeat_secs: u64,
 
     /// CLI runner backend: auto | agy | claude | codex | gemini | custom
     #[arg(long, env = "A2A_RUNNER", default_value = "auto")]
@@ -56,10 +94,10 @@ struct Args {
     cwd: String,
 
     /// Directory to persist task JSON state files
-    #[arg(long, env = "A2A_TASKS_DIR", default_value = "~/.cli2a2a/tasks")]
+    #[arg(long, env = "A2A_TASKS_DIR", default_value = "~/.bot2bot/tasks")]
     tasks_dir: String,
 
-    /// Optional HTTP/HTTPS proxy URL passed to child CLI and board reporter
+    /// Optional HTTP/HTTPS proxy URL passed to child CLI and HTTP clients
     #[arg(long, env = "A2A_PROXY")]
     proxy: Option<String>,
 
@@ -70,6 +108,107 @@ struct Args {
     /// Optional Bearer token for dashboard reporting
     #[arg(long, env = "A2A_BOARD_TOKEN")]
     board_token: Option<String>,
+}
+
+#[derive(ClapArgs, Debug, Clone)]
+struct HubArgs {
+    /// Bind IP for Hub HTTP API (recommended: 127.0.0.1 or WireGuard/LAN private IP)
+    #[arg(long, env = "A2A_HUB_HOST", default_value = "127.0.0.1")]
+    host: String,
+
+    /// Listen TCP port for Hub
+    #[arg(long, env = "A2A_HUB_PORT", default_value_t = 8090)]
+    port: u16,
+
+    /// Hub display name shown in agent-card.json and dashboard
+    #[arg(long, env = "A2A_HUB_NAME", default_value = "bot2bot-Hub")]
+    name: String,
+
+    /// Optional reachable Hub base URL used for worker callbacks (defaults to http://<host>:<port>/)
+    #[arg(long, env = "A2A_HUB_ADVERTISE_URL")]
+    advertise_url: Option<String>,
+
+    /// Directory to persist Hub worker registry and task pool JSON files
+    #[arg(long, env = "A2A_HUB_STATE_DIR", default_value = "~/.bot2bot/hub")]
+    state_dir: String,
+
+    /// Enable optional L2 AI router fallback when L1 scope rules cannot uniquely match (default: false, 0 Token)
+    #[arg(
+        long,
+        env = "A2A_AI_ROUTER",
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    ai_router: bool,
+
+    /// CLI runner used by L2 AI router when --ai-router is enabled (auto | agy | claude | codex | gemini | custom)
+    #[arg(long, env = "A2A_ROUTER_RUNNER", default_value = "auto")]
+    router_runner: String,
+
+    /// Custom command template for L2 AI router when --router-runner custom
+    #[arg(long, env = "A2A_ROUTER_CUSTOM_CMD")]
+    router_custom_cmd: Option<String>,
+
+    /// Worker heartbeat TTL in seconds before marking offline
+    #[arg(long, env = "A2A_WORKER_TTL_SECS", default_value_t = 90)]
+    worker_ttl_secs: u64,
+
+    /// Optional HTTP/HTTPS proxy URL for outbound HTTP requests and L2 router CLI
+    #[arg(long, env = "A2A_PROXY")]
+    proxy: Option<String>,
+
+    /// Optional read-only dashboard report endpoint
+    #[arg(long, env = "A2A_BOARD_URL")]
+    board_url: Option<String>,
+
+    /// Optional Bearer token for dashboard reporting
+    #[arg(long, env = "A2A_BOARD_TOKEN")]
+    board_token: Option<String>,
+}
+
+#[derive(ClapArgs, Debug, Clone)]
+struct SubmitArgs {
+    /// Target Hub base URL (e.g. http://192.168.10.2:8090)
+    #[arg(long, env = "A2A_HUB", default_value = "http://127.0.0.1:8090")]
+    hub: String,
+
+    /// Explicit target worker name (L1 fast-path direct match)
+    #[arg(long)]
+    to: Option<String>,
+
+    /// Comma-separated routing tags to boost L1 scope matching
+    #[arg(long, default_value = "")]
+    tags: String,
+
+    /// Optional worker name to notify automatically after task completion
+    #[arg(long = "callback-to")]
+    callback_to: Option<String>,
+
+    /// Optional custom task ID (1-64 ASCII letters, digits, '-', '_' or '.')
+    #[arg(long)]
+    id: Option<String>,
+
+    /// Optional runner override forwarded to target worker
+    #[arg(long)]
+    runner: Option<String>,
+
+    /// Optional working directory override forwarded to target worker
+    #[arg(long)]
+    cwd: Option<String>,
+
+    /// Optional HTTP/HTTPS proxy URL
+    #[arg(long, env = "A2A_PROXY")]
+    proxy: Option<String>,
+
+    /// Emit machine-readable JSON output (AI-Native)
+    #[arg(long, default_value_t = false)]
+    json: bool,
+
+    /// Task prompt text (pass '-' or omit to read from stdin)
+    #[arg(trailing_var_arg = true)]
+    prompt: Vec<String>,
 }
 
 fn respond_json(req: Request, status: u16, body: &Value) {
@@ -118,6 +257,9 @@ fn handle_get(url: &str, cfg: &ServerConfig) -> (u16, Value) {
             json!({
                 "status": "ok",
                 "version": VERSION,
+                "name": cfg.name,
+                "scopes": cfg.scopes,
+                "hubUrl": cfg.hub_url,
                 "defaultRunner": cfg.default_runner,
                 "availableRunners": cfg.available_runner_names()
             }),
@@ -261,6 +403,23 @@ fn handle_post(url: &str, raw: &str, cfg: &Arc<ServerConfig>) -> (u16, Value) {
                 .to_string_lossy()
                 .to_string();
 
+            let hub_task_id = meta
+                .and_then(|m| m.get("hubTaskId").or_else(|| m.get("hub_task_id")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            let hub_callback_url = meta
+                .and_then(|m| {
+                    m.get("hubCallbackUrl")
+                        .or_else(|| m.get("hub_callback_url"))
+                })
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .map(|s| s.to_string());
+
             let now = Local::now().format("%Y-%m-%dT%H:%M:%S%z").to_string();
             let record = TaskRecord {
                 id: task_id.clone(),
@@ -273,6 +432,8 @@ fn handle_post(url: &str, raw: &str, cfg: &Arc<ServerConfig>) -> (u16, Value) {
                     state: "working".into(),
                     message: None,
                 },
+                hub_task_id,
+                hub_callback_url,
             };
 
             if let Err(e) = cfg.save_task(&record) {
@@ -361,13 +522,18 @@ fn handle_request(mut req: Request, cfg: Arc<ServerConfig>) {
     respond_json(req, 405, &json!({ "error": "method not allowed" }));
 }
 
-fn main() -> Result<()> {
-    let args = Args::parse();
+fn run_worker(args: WorkerArgs) -> Result<()> {
     let extra = split_simple_args(&args.extra_args);
+    let scopes = parse_csv_list(&args.scope);
+    let heartbeat_secs = args.heartbeat_secs.max(5);
+
     let cfg = Arc::new(ServerConfig::new(
         args.host,
         args.port,
         args.name,
+        scopes,
+        args.hub,
+        args.advertise_url,
         args.runner,
         args.custom_cmd,
         extra,
@@ -383,10 +549,31 @@ fn main() -> Result<()> {
         Server::http(&addr).map_err(|e| anyhow::anyhow!("Failed to bind {}: {}", addr, e))?;
 
     let detected = cfg.available_runner_names();
-    println!(
-        "cli2a2a v{} (Rust) listening on http://{} (default runner: {}, detected: {:?})",
-        VERSION, addr, cfg.default_runner, detected
-    );
+    if let Some(hub_url) = &cfg.hub_url {
+        println!(
+            "bot2bot v{} (Rust) worker '{}' listening on http://{} (runner: {}, detected: {:?}, scopes: {:?}, hub: {})",
+            VERSION, cfg.name, addr, cfg.default_runner, detected, cfg.scopes, hub_url
+        );
+    } else {
+        println!(
+            "bot2bot v{} (Rust) listening on http://{} (default runner: {}, detected: {:?})",
+            VERSION, addr, cfg.default_runner, detected
+        );
+    }
+
+    if cfg.hub_url.is_some() {
+        let reg_cfg = Arc::clone(&cfg);
+        std::thread::spawn(move || loop {
+            if let Err(e) = reg_cfg.register_with_hub() {
+                eprintln!(
+                    "[bot2bot] Hub registration/heartbeat warning ({}): {}",
+                    reg_cfg.hub_url.as_deref().unwrap_or(""),
+                    e
+                );
+            }
+            std::thread::sleep(Duration::from_secs(heartbeat_secs));
+        });
+    }
 
     if cfg.board_url.is_some() && cfg.board_token.is_some() {
         let hb_cfg = Arc::clone(&cfg);
@@ -404,6 +591,59 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn run_hub(args: HubArgs) -> Result<()> {
+    let hub = Arc::new(HubConfig::new(
+        args.host,
+        args.port,
+        args.name,
+        args.advertise_url,
+        args.state_dir,
+        args.ai_router,
+        args.router_runner,
+        args.router_custom_cmd,
+        args.worker_ttl_secs,
+        args.proxy,
+        args.board_url,
+        args.board_token,
+    )?);
+    run_hub_server(hub)
+}
+
+fn run_submit(args: SubmitArgs) -> Result<()> {
+    let prompt = if args.prompt.is_empty()
+        || (args.prompt.len() == 1 && args.prompt[0].trim() == "-")
+    {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        args.prompt.join(" ")
+    };
+
+    run_submit_cli(
+        &args.hub,
+        args.to,
+        &args.tags,
+        args.callback_to,
+        args.id,
+        args.runner,
+        args.cwd,
+        args.proxy.as_deref(),
+        args.json,
+        prompt,
+    )
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        None => run_worker(cli.worker),
+        Some(Commands::Worker(w)) => run_worker(w),
+        Some(Commands::Hub(h)) => run_hub(h),
+        Some(Commands::Submit(s)) => run_submit(s),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,7 +652,7 @@ mod tests {
 
     fn test_server_cfg(suffix: &str) -> (Arc<ServerConfig>, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "cli2a2a_http_test_{}_{}",
+            "bot2bot_http_test_{}_{}",
             std::process::id(),
             suffix
         ));
@@ -423,6 +663,9 @@ mod tests {
                 "127.0.0.1".into(),
                 18090,
                 "Test-Worker".into(),
+                vec!["ios-eye".into(), "visual-diff".into()],
+                None,
+                None,
                 "custom".into(),
                 Some("echo {prompt}".into()),
                 vec![],
@@ -438,6 +681,126 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_backward_compatible_standalone_parsing() {
+        // Legacy Mode 1 without subcommand
+        let cli = Cli::try_parse_from([
+            "bot2bot",
+            "--host",
+            "192.168.10.2",
+            "--port",
+            "8091",
+            "--name",
+            "Home-Worker",
+            "--runner",
+            "claude",
+        ])
+        .unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.worker.host, "192.168.10.2");
+        assert_eq!(cli.worker.port, 8091);
+        assert_eq!(cli.worker.name, "Home-Worker");
+        assert_eq!(cli.worker.runner, "claude");
+        assert!(cli.worker.hub.is_none());
+    }
+
+    #[test]
+    fn test_cli_worker_hub_and_submit_subcommands() {
+        // Mode 2: worker attached to hub with scopes
+        let cli = Cli::try_parse_from([
+            "bot2bot",
+            "worker",
+            "--host",
+            "192.168.10.2",
+            "--port",
+            "8091",
+            "--name",
+            "ios-eye",
+            "--scope",
+            "ios-eye,ios-testing,visual-diff",
+            "--hub",
+            "http://192.168.10.2:8090",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Worker(w)) => {
+                assert_eq!(w.name, "ios-eye");
+                assert_eq!(w.port, 8091);
+                assert_eq!(
+                    parse_csv_list(&w.scope),
+                    vec!["ios-eye", "ios-testing", "visual-diff"]
+                );
+                assert_eq!(w.hub.as_deref(), Some("http://192.168.10.2:8090"));
+            }
+            other => panic!("expected Worker subcommand, got {:?}", other),
+        }
+
+        // Hub subcommand with explicit --ai-router false and --ai-router true
+        let cli_false = Cli::try_parse_from([
+            "bot2bot",
+            "hub",
+            "--host",
+            "192.168.10.2",
+            "--port",
+            "8090",
+            "--state-dir",
+            "/tmp/bot2bot-hub",
+            "--ai-router",
+            "false",
+        ])
+        .unwrap();
+        match cli_false.command {
+            Some(Commands::Hub(h)) => {
+                assert_eq!(h.host, "192.168.10.2");
+                assert_eq!(h.port, 8090);
+                assert!(!h.ai_router);
+            }
+            other => panic!("expected Hub subcommand, got {:?}", other),
+        }
+
+        let cli_true = Cli::try_parse_from([
+            "bot2bot",
+            "hub",
+            "--ai-router",
+            "true",
+            "--router-runner",
+            "auto",
+        ])
+        .unwrap();
+        match cli_true.command {
+            Some(Commands::Hub(h)) => {
+                assert!(h.ai_router);
+                assert_eq!(h.router_runner, "auto");
+            }
+            other => panic!("expected Hub subcommand, got {:?}", other),
+        }
+
+        // Submit subcommand
+        let cli_sub = Cli::try_parse_from([
+            "bot2bot",
+            "submit",
+            "--hub",
+            "http://192.168.10.2:8090",
+            "--to",
+            "ios-eye",
+            "--callback-to",
+            "pobbot",
+            "--json",
+            "optimize visual-diff threshold",
+        ])
+        .unwrap();
+        match cli_sub.command {
+            Some(Commands::Submit(s)) => {
+                assert_eq!(s.hub, "http://192.168.10.2:8090");
+                assert_eq!(s.to.as_deref(), Some("ios-eye"));
+                assert_eq!(s.callback_to.as_deref(), Some("pobbot"));
+                assert!(s.json);
+                assert_eq!(s.prompt, vec!["optimize visual-diff threshold"]);
+            }
+            other => panic!("expected Submit subcommand, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn test_get_routes_and_query_strings() {
         let (cfg, dir) = test_server_cfg("get_routes");
 
@@ -445,6 +808,7 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(card["name"], "Test-Worker");
         assert_eq!(card["version"], VERSION);
+        assert_eq!(card["scopes"], json!(["ios-eye", "visual-diff"]));
 
         let (st, card2) = handle_get("/.well-known/agent.json", &cfg);
         assert_eq!(st, 200);
@@ -477,7 +841,11 @@ mod tests {
         let (cfg, dir) = test_server_cfg("post_validation");
 
         // Wrong path -> 404
-        let (st, _) = handle_post("/wrong", r#"{"jsonrpc":"2.0","id":"1","method":"tasks/list"}"#, &cfg);
+        let (st, _) = handle_post(
+            "/wrong",
+            r#"{"jsonrpc":"2.0","id":"1","method":"tasks/list"}"#,
+            &cfg,
+        );
         assert_eq!(st, 404);
 
         // Malformed JSON -> -32700

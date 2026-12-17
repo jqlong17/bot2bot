@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +28,66 @@ pub fn generate_task_id() -> String {
         .unwrap_or(0);
     let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("task-{}-{}", ts, seq)
+}
+
+/// Parse a comma-separated list into trimmed, non-empty, case-insensitively deduplicated items.
+pub fn parse_csv_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Build a `ureq::Agent` with optional HTTP/HTTPS proxy and timeout.
+pub fn build_http_agent(proxy: Option<&str>, timeout_secs: u64) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(timeout_secs));
+    if let Some(proxy_str) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(p) = ureq::Proxy::new(proxy_str) {
+            builder = builder.proxy(p);
+        }
+    }
+    builder.build()
+}
+
+/// Cross-platform atomic file write (temp file in same directory + rename).
+pub fn atomic_write_file(dir: &Path, target: &Path, label: &str, data: &str) -> Result<()> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let safe_label: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let tmp = dir.join(format!(".{}.{}.{}.tmp", safe_label, std::process::id(), seq));
+    if let Err(e) = fs::write(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    #[cfg(windows)]
+    {
+        if target.exists() {
+            let _ = fs::remove_file(target);
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// Strictly validate task IDs so filename mapping is 1-to-1 and immune to path traversal or collision.
@@ -74,12 +134,23 @@ pub struct TaskRecord {
     pub cwd: String,
     pub prompt: String,
     pub status: TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "hubTaskId")]
+    pub hub_task_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "hubCallbackUrl"
+    )]
+    pub hub_callback_url: Option<String>,
 }
 
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub name: String,
+    pub scopes: Vec<String>,
+    pub hub_url: Option<String>,
+    pub advertise_url: String,
     pub default_runner: String,
     pub available_runners: BTreeMap<String, String>,
     pub custom_cmd: Option<String>,
@@ -97,6 +168,9 @@ impl ServerConfig {
         host: String,
         port: u16,
         name: String,
+        scopes: Vec<String>,
+        hub_url: Option<String>,
+        advertise_url: Option<String>,
         runner_arg: String,
         custom_cmd: Option<String>,
         extra_args: Vec<String>,
@@ -124,10 +198,23 @@ impl ServerConfig {
         let tasks_path = expand_tilde(&tasks_dir);
         fs::create_dir_all(&tasks_path)?;
 
+        let normalized_hub = hub_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+
+        let resolved_advertise = advertise_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .map(|u| if u.ends_with('/') { u } else { format!("{}/", u) })
+            .unwrap_or_else(|| format!("http://{}:{}/", host, port));
+
         Ok(Self {
             host,
             port,
             name,
+            scopes,
+            hub_url: normalized_hub,
+            advertise_url: resolved_advertise,
             default_runner,
             available_runners,
             custom_cmd,
@@ -168,13 +255,14 @@ impl ServerConfig {
         json!({
             "name": self.name,
             "description": format!(
-                "Universal Rust CLI-to-A2A worker (default runner: {}; detected: {}).",
+                "Universal Rust bot2bot A2A worker (default runner: {}; detected: {}).",
                 self.default_runner,
                 if detected.is_empty() { "none".to_string() } else { detected.join(", ") }
             ),
-            "url": format!("http://{}:{}/", self.host, self.port),
+            "url": self.advertise_url,
             "version": VERSION,
             "protocolVersion": "2026-12",
+            "scopes": self.scopes,
             "capabilities": {
                 "streaming": false,
                 "pushNotifications": false,
@@ -220,20 +308,8 @@ impl ServerConfig {
         let path = self
             .task_path(&task.id)
             .ok_or_else(|| anyhow::anyhow!("Invalid task id: {}", task.id))?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .tasks_dir
-            .join(format!(".{}.{}.{}.tmp", task.id, std::process::id(), seq));
         let data = serde_json::to_string_pretty(task)?;
-        if let Err(e) = fs::write(&tmp, data) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        if let Err(e) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        Ok(())
+        atomic_write_file(&self.tasks_dir, &path, &task.id, &data)
     }
 
     pub fn load_task(&self, task_id: &str) -> Option<TaskRecord> {
@@ -285,6 +361,91 @@ impl ServerConfig {
             }
         }
         out
+    }
+
+    pub fn has_working_task(&self) -> bool {
+        let Ok(entries) = fs::read_dir(&self.tasks_dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Ok(t) = serde_json::from_str::<TaskRecord>(&raw) {
+                        if t.status.state == "working" {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn register_with_hub(&self) -> Result<()> {
+        let Some(hub_url) = &self.hub_url else {
+            return Ok(());
+        };
+        let endpoint = format!("{}/hub/register", hub_url);
+        let status = if self.has_working_task() {
+            "working"
+        } else {
+            "online"
+        };
+        let payload = json!({
+            "name": self.name,
+            "url": self.advertise_url,
+            "scopes": self.scopes,
+            "defaultRunner": self.default_runner,
+            "availableRunners": self.available_runner_names(),
+            "status": status,
+            "agentCard": self.agent_card()
+        });
+        let agent = build_http_agent(self.proxy.as_deref(), 10);
+        agent
+            .post(&endpoint)
+            .set("User-Agent", &format!("bot2bot/{}", VERSION))
+            .send_json(payload)?;
+        Ok(())
+    }
+
+    pub fn notify_hub_callback(&self, task: &TaskRecord) {
+        let callback_url = match (&task.hub_callback_url, &self.hub_url, &task.hub_task_id) {
+            (Some(url), _, _) if !url.trim().is_empty() => url.clone(),
+            (_, Some(hub), Some(_)) => format!("{}/hub/callback", hub),
+            _ => return,
+        };
+
+        let hub_task_id = task
+            .hub_task_id
+            .clone()
+            .unwrap_or_else(|| task.id.clone());
+
+        let output_text = task
+            .status
+            .message
+            .as_ref()
+            .and_then(|m| m.parts.first())
+            .map(|p| p.text.clone())
+            .unwrap_or_default();
+
+        let summary: String = output_text.trim().chars().take(300).collect();
+
+        let payload = json!({
+            "taskId": hub_task_id,
+            "workerName": self.name,
+            "workerTaskId": task.id,
+            "state": task.status.state,
+            "summary": summary,
+            "output": output_text,
+            "updatedAt": task.updated_at
+        });
+
+        let agent = build_http_agent(self.proxy.as_deref(), 12);
+        let _ = agent
+            .post(&callback_url)
+            .set("User-Agent", &format!("bot2bot/{}", VERSION))
+            .send_json(payload);
     }
 
     pub fn report_to_board(&self) {
@@ -345,9 +506,9 @@ impl ServerConfig {
 
         let detected: Vec<&str> = self.available_runners.keys().map(|s| s.as_str()).collect();
         let role = if detected.is_empty() {
-            format!("cli2a2a ({})", self.default_runner)
+            format!("bot2bot ({})", self.default_runner)
         } else {
-            format!("cli2a2a ({})", detected.join(", "))
+            format!("bot2bot ({})", detected.join(", "))
         };
 
         let payload = json!({
@@ -361,17 +522,11 @@ impl ServerConfig {
             "tasks": tasks
         });
 
-        let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(12));
-        if let Some(proxy_str) = &self.proxy {
-            if let Ok(proxy) = ureq::Proxy::new(proxy_str) {
-                builder = builder.proxy(proxy);
-            }
-        }
-        let agent = builder.build();
+        let agent = build_http_agent(self.proxy.as_deref(), 12);
         let _ = agent
             .post(url)
             .set("Authorization", &format!("Bearer {}", token))
-            .set("User-Agent", &format!("cli2a2a/{}", VERSION))
+            .set("User-Agent", &format!("bot2bot/{}", VERSION))
             .send_json(payload);
     }
 
@@ -483,6 +638,10 @@ impl ServerConfig {
 
             let _ = cfg.save_task(&task);
             cfg.report_to_board();
+            cfg.notify_hub_callback(&task);
+            if cfg.hub_url.is_some() {
+                let _ = cfg.register_with_hub();
+            }
         });
     }
 }
@@ -494,7 +653,7 @@ mod tests {
 
     fn make_test_cfg(suffix: &str, custom_cmd: Option<&str>) -> (ServerConfig, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "cli2a2a_state_test_{}_{}",
+            "bot2bot_state_test_{}_{}",
             std::process::id(),
             suffix
         ));
@@ -504,6 +663,9 @@ mod tests {
             "127.0.0.1".into(),
             18090,
             "UnitTest-Worker".into(),
+            vec!["ios-eye".into(), "visual-diff".into()],
+            None,
+            None,
             if custom_cmd.is_some() {
                 "custom".into()
             } else {
@@ -563,6 +725,8 @@ mod tests {
                 state: "working".into(),
                 message: None,
             },
+            hub_task_id: None,
+            hub_callback_url: None,
         };
         cfg.save_task(&rec).unwrap();
 
@@ -594,8 +758,34 @@ mod tests {
     #[test]
     fn test_resolve_work_dir_fallback() {
         let (cfg, dir) = make_test_cfg("cwd_fallback", Some("echo {prompt}"));
-        let resolved = cfg.resolve_work_dir(Some("/definitely/does/not/exist/cli2a2a"));
+        let resolved = cfg.resolve_work_dir(Some("/definitely/does/not/exist/bot2bot"));
         assert_eq!(resolved, dir);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_csv_list_dedup_and_trim() {
+        assert_eq!(
+            parse_csv_list(" ios-eye, visual-diff , IOS-EYE , , ios-testing "),
+            vec!["ios-eye", "visual-diff", "ios-testing"]
+        );
+        assert!(parse_csv_list(" , , ").is_empty());
+    }
+
+    #[test]
+    fn test_v020_task_record_backward_compat_deserialization() {
+        let legacy_json = r#"{
+            "id": "legacy-01",
+            "runner": "claude",
+            "createdAt": "2026-12-17T10:00:00+0800",
+            "updatedAt": "2026-12-17T10:01:00+0800",
+            "cwd": "/tmp",
+            "prompt": "legacy prompt",
+            "status": { "state": "completed" }
+        }"#;
+        let rec: TaskRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(rec.id, "legacy-01");
+        assert!(rec.hub_task_id.is_none());
+        assert!(rec.hub_callback_url.is_none());
     }
 }
